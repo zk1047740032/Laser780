@@ -3,6 +3,7 @@ import re
 import csv
 import time
 import tkinter as tk
+import winsound
 from tkinter import ttk, filedialog, messagebox
 from datetime import datetime
 from threading import Thread, Event
@@ -146,44 +147,72 @@ class Laser780_UIAuto:
             self.log(f"[上位机] Box Temp读取失败：{e}")
             return None
 
+    def laser_off(self):
+        if self.win is None:
+            self.log("[上位机] 关闭激光器失败：未连接窗口 (self.win is None)")
+            return False
+        try:
+            self.log("[上位机] 正在点击 On/OFF 按钮关闭激光器...")
+            button = self.win.child_window(auto_id="button_OnOFF", class_name="WindowsForms10.Window.8.app.0.141b42a_r7_ad1")
+            if button.is_enabled():
+                button.click()
+                self.log("[上位机] 已点击 On/OFF 按钮")
+                return True
+            else:
+                self.log("[上位机] On/OFF 按钮当前不可用")
+                return False
+        except Exception as e:
+            self.log(f"[上位机] 关闭激光器失败：{e}")
+            return False
+
 
 class PowerReader:
-    def __init__(self, exe_path, log_func=print):
+    def __init__(self, exe_path, meter_count=1, log_func=print):
         self.exe_path = exe_path
+        self.meter_count = meter_count
         self.log = log_func
         self.app = None
-        self.data_item = None
+        self.table_control = None
         timings.Timings.window_find_timeout = 0
         timings.Timings.exists_timeout = 0
         timings.Timings.after_click_wait = 0
 
     def connect(self):
         try:
-            self.log("[功率计] 尝试连接功率计...")
+            self.log(f"[功率计] 尝试连接功率计 (共{self.meter_count}个)...")
             self.app = Application(backend="uia").connect(path=self.exe_path)
             main_dlg = self.app.top_window()
-            self.data_item = main_dlg.child_window(control_type="DataItem", found_index=1).wrapper_object()
-            self.log("[功率计] 功率计连接成功")
+            table_id = "MainWidget.stackedWidget.pageMeasure.wgData.wgPowerTable.tableWidgetPower"
+            self.table_control = main_dlg.child_window(auto_id=table_id).wrapper_object()
+            self.log(f"[功率计] 成功连接")
             return True
         except Exception as e:
             self.log(f"[功率计] 连接失败: {e}")
             return False
 
     def read_power(self):
-        if self.data_item is None:
-            return None
-        try:
-            return self.data_item.element_info.name
-        except Exception as e:
-            self.log(f"[功率计] 读取失败: {e}")
-            return None
+        if not self.table_control:
+            return [None] * self.meter_count
+        children = self.table_control.children()
+        results = []
+        i = 4
+        while i + 2 < len(children) and len(results) < self.meter_count:
+            val = children[i + 1].window_text()
+            try:
+                results.append(float(val))
+            except:
+                results.append(None)
+            i += 3
+        while len(results) < self.meter_count:
+            results.append(None)
+        return results
 
 
 class LaserMeterApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Laser780 综合数据采集程序")
-        self.root.geometry("1000x650")
+        self.root.title("光纤-裸板780老化监控")
+        self.root.geometry("1000x1230")
 
         self.running = False
         self.collection_thread = None
@@ -193,6 +222,14 @@ class LaserMeterApp:
 
         self.laser = None
         self.power_reader = None
+
+        self.warning_active = False
+        self.warning_time = None
+        self.warning_delay_minutes = 10
+        self.laser_off_clicked = False
+        self.alarm_threshold = 0.1
+        self.alarm_thread = None
+        self.alarm_running = False
 
         self._setup_ui()
 
@@ -210,7 +247,7 @@ class LaserMeterApp:
         self._setup_right_panel(right_frame)
 
     def _setup_left_panel(self, parent):
-        title_label = ttk.Label(parent, text="控制面板", font=("Microsoft YaHei", 14, "bold"))
+        title_label = ttk.Label(parent, text="参数设置", font=("Microsoft YaHei", 14, "bold"))
         title_label.pack(pady=(0, 20))
 
         file_frame = ttk.LabelFrame(parent, text="文件设置", padding=10)
@@ -245,6 +282,14 @@ class LaserMeterApp:
         self.power_path_var = tk.StringVar(value=r"D:\Program Files (x86)\LBTEK\OpticalPowerMeter\OpticalPowerMeter.exe")
         ttk.Entry(power_path_frame, textvariable=self.power_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
+        meter_count_frame = ttk.Frame(power_frame)
+        meter_count_frame.pack(fill=tk.X, pady=(5, 0))
+        ttk.Label(meter_count_frame, text="功率计数量:").pack(side=tk.LEFT)
+        self.meter_count_var = tk.IntVar(value=1)
+        meter_count_spin = ttk.Spinbox(meter_count_frame, from_=1, to=8, textvariable=self.meter_count_var, width=5)
+        meter_count_spin.pack(side=tk.RIGHT)
+        ttk.Label(meter_count_frame, text="(1-8)").pack(side=tk.RIGHT, padx=(0, 5))
+
         settings_frame = ttk.LabelFrame(parent, text="采集参数", padding=10)
         settings_frame.pack(fill=tk.X, pady=(0, 10))
 
@@ -261,6 +306,29 @@ class LaserMeterApp:
         self.interval_var = tk.IntVar(value=1)
         interval_spin = ttk.Spinbox(interval_frame, from_=1, to=60, textvariable=self.interval_var, width=10)
         interval_spin.pack(side=tk.RIGHT)
+
+        warning_frame = ttk.LabelFrame(parent, text="预警设置", padding=10)
+        warning_frame.pack(fill=tk.X, pady=(0, 10))
+
+        warning_status_frame = ttk.Frame(warning_frame)
+        warning_status_frame.pack(fill=tk.X)
+        ttk.Label(warning_status_frame, text="预警状态:").pack(side=tk.LEFT)
+        self.warning_label = tk.Label(warning_status_frame, text="状态正常", bg="green", fg="white", width=15, relief=tk.SUNKEN)
+        self.warning_label.pack(side=tk.LEFT, padx=(5, 0))
+
+        warning_delay_frame = ttk.Frame(warning_frame)
+        warning_delay_frame.pack(fill=tk.X, pady=(5, 0))
+        ttk.Label(warning_delay_frame, text="预警延迟关闭 (分钟):").pack(side=tk.LEFT)
+        self.warning_delay_var = tk.IntVar(value=10)
+        warning_delay_spin = ttk.Spinbox(warning_delay_frame, from_=1, to=60, textvariable=self.warning_delay_var, width=5)
+        warning_delay_spin.pack(side=tk.RIGHT)
+
+        alarm_threshold_frame = ttk.Frame(warning_frame)
+        alarm_threshold_frame.pack(fill=tk.X, pady=(5, 0))
+        ttk.Label(alarm_threshold_frame, text="报警阈值 (mW):").pack(side=tk.LEFT)
+        self.alarm_threshold_var = tk.DoubleVar(value=0.1)
+        alarm_threshold_spin = ttk.Spinbox(alarm_threshold_frame, from_=0.01, to=10.0, increment=0.01, textvariable=self.alarm_threshold_var, width=10)
+        alarm_threshold_spin.pack(side=tk.RIGHT)
 
         button_frame = ttk.Frame(parent)
         button_frame.pack(pady=20)
@@ -283,8 +351,8 @@ class LaserMeterApp:
         self.elapsed_label.pack(anchor=tk.W, pady=(5, 0))
 
     def _setup_right_panel(self, parent):
-        title_label = ttk.Label(parent, text="日志区域", font=("Microsoft YaHei", 14, "bold"))
-        title_label.pack(pady=(0, 10))
+        # title_label = ttk.Label(parent, text="日志区域", font=("Microsoft YaHei", 14, "bold"))
+        # title_label.pack(pady=(0, 10))
 
         log_frame = ttk.Frame(parent)
         log_frame.pack(fill=tk.BOTH, expand=True)
@@ -342,8 +410,11 @@ class LaserMeterApp:
             self._log_message("上位机连接失败", "ERROR")
             return
 
+        meter_count = self.meter_count_var.get()
+
         self.power_reader = PowerReader(
             exe_path=self.power_path_var.get(),
+            meter_count=meter_count,
             log_func=self._log_message
         )
 
@@ -354,26 +425,32 @@ class LaserMeterApp:
         runtime_hours = self.runtime_var.get()
         interval_seconds = self.interval_var.get()
 
-        self._log_message(f"开始采集任务 (运行时长: {runtime_hours}h, 间隔: {interval_seconds}s)", "SUCCESS")
+        self._log_message(f"开始采集任务 (运行时长: {runtime_hours}h, 间隔: {interval_seconds}s, 功率计: {meter_count}个)", "SUCCESS")
         self._log_message(f"数据将保存至: {file_path}", "INFO")
 
         self.running = True
         self.stop_event.clear()
         self.data_count = 0
         self.start_time = time.time()
+        self.warning_active = False
+        self.warning_time = None
+        self.warning_delay_minutes = self.warning_delay_var.get()
+        self.alarm_threshold = self.alarm_threshold_var.get()
+        self.laser_off_clicked = False
+        self.warning_label.config(text="状态正常", bg="green")
         self.start_button.config(state=tk.DISABLED)
         self.stop_button.config(state=tk.NORMAL)
         self.status_label.config(text="状态: 采集中...", foreground="green")
 
-        self.collection_thread = Thread(target=self._collection_worker, args=(file_path, runtime_hours * 3600, interval_seconds))
+        self.collection_thread = Thread(target=self._collection_worker, args=(file_path, runtime_hours * 3600, interval_seconds, meter_count))
         self.collection_thread.daemon = True
         self.collection_thread.start()
 
-    def _collection_worker(self, file_path, runtime_seconds, interval):
+    def _collection_worker(self, file_path, runtime_seconds, interval, meter_count):
         try:
             with open(file_path, 'w', newline='', encoding='utf-8-sig') as f:
                 writer = csv.writer(f)
-                writer.writerow([
+                csv_header = [
                     "时间",
                     "电流1",
                     "电流2",
@@ -382,9 +459,11 @@ class LaserMeterApp:
                     "Power1",
                     "Power2",
                     "Power",
-                    "箱温度",
-                    "光学功率"
-                ])
+                    "箱温度"
+                ]
+                for i in range(1, meter_count + 1):
+                    csv_header.append(f"光学功率{i}")
+                writer.writerow(csv_header)
 
                 start_time = time.time()
 
@@ -404,7 +483,45 @@ class LaserMeterApp:
                     power2 = self.laser.Power2()
                     power = self.laser.Power()
                     box_temp = self.laser.Box_Temp()
-                    optical_power = self.power_reader.read_power()
+                    optical_powers = self.power_reader.read_power()
+
+                    low_power_indices = []
+                    for i, p in enumerate(optical_powers):
+                        if p is None or (isinstance(p, (int, float)) and p < self.alarm_threshold):
+                            low_power_indices.append(i + 1)
+
+                    if low_power_indices and not self.warning_active:
+                        self.warning_active = True
+                        self.warning_time = time.time()
+                        low_str = ", ".join([f"P{i}" for i in low_power_indices])
+                        self.root.after(0, lambda lows=low_str:
+                            self._log_message(f"预警！检测到以下功率低于阈值({self.alarm_threshold}mW): {lows}", "ERROR"))
+                        self.root.after(0, lambda:
+                            self.warning_label.config(text="功率异常！等待关闭...", bg="red"))
+                        if self.alarm_thread is None:
+                            self.alarm_running = True
+                            self.alarm_thread = Thread(target=self._play_alarm_sound, daemon=True)
+                            self.alarm_thread.start()
+
+                    if self.warning_active and not self.laser_off_clicked:
+                        elapsed_since_warning = time.time() - self.warning_time
+                        remaining_seconds = self.warning_delay_minutes * 60 - elapsed_since_warning
+                        if remaining_seconds <= 0:
+                            self.root.after(0, lambda:
+                                self._log_message(f"延迟时间已到，正在关闭激光器...", "ERROR"))
+                            if self.laser.laser_off():
+                                self.laser_off_clicked = True
+                                self.alarm_running = False
+                                self.root.after(0, lambda:
+                                    self.warning_label.config(text="已关闭激光器", bg="red"))
+                                self.root.after(0, lambda:
+                                    self._log_message("激光器已关闭", "ERROR"))
+                            else:
+                                self.root.after(0, lambda:
+                                    self._log_message("激光器关闭失败", "ERROR"))
+                        else:
+                            self.root.after(0, lambda rem=int(remaining_seconds):
+                                self.warning_label.config(text=f"等待关闭({rem}秒)", bg="orange"))
 
                     data_row = [
                         timestamp,
@@ -415,16 +532,17 @@ class LaserMeterApp:
                         power1,
                         power2,
                         power,
-                        box_temp,
-                        optical_power
+                        box_temp
                     ]
+                    data_row.extend(optical_powers)
 
                     writer.writerow(data_row)
                     f.flush()
 
                     self.data_count += 1
-                    self.root.after(0, lambda c1=current1, c2=current2, t=temperature, p=optical_power:
-                        self._log_message(f"采集 -> 电流1: {c1}, 电流2: {c2}, 温度: {t}, 功率: {p}", "SUCCESS"))
+                    power_str = ", ".join([f"P{i+1}:{p}" for i, p in enumerate(optical_powers) if p is not None])
+                    self.root.after(0, lambda c1=current1, c2=current2, t=temperature, ps=power_str:
+                        self._log_message(f"采集 -> 电流1: {c1}, 电流2: {c2}, 温度: {t}, {ps}", "SUCCESS"))
 
                     self.root.after(0, self._update_status)
 
@@ -449,10 +567,16 @@ class LaserMeterApp:
             self.elapsed_label.config(text=f"已运行: {elapsed} 秒")
         self.data_count_label.config(text=f"已采集: {self.data_count} 条数据")
 
+    def _play_alarm_sound(self):
+        while self.alarm_running and self.running:
+            winsound.Beep(2600, 2000)
+            #winsound.Beep(1800, 300)
+
     def _stop_collection(self):
         self._log_message("正在停止采集...", "WARNING")
         self.stop_event.set()
         self.running = False
+        self.alarm_running = False
 
     def _on_collection_stop(self):
         self.running = False
@@ -460,12 +584,14 @@ class LaserMeterApp:
         self.stop_button.config(state=tk.DISABLED)
         self.status_label.config(text="状态: 已停止", foreground="red")
         self._log_message("采集已停止", "SYSTEM")
+        self.alarm_thread = None
 
     def _on_closing(self):
         if self.running:
             self._log_message("正在停止采集...", "WARNING")
             self.running = False
             self.stop_event.set()
+            self.alarm_running = False
         self.root.destroy()
 
 
@@ -474,3 +600,4 @@ if __name__ == "__main__":
     app = LaserMeterApp(root)
     root.protocol("WM_DELETE_WINDOW", app._on_closing)
     root.mainloop()
+# pyinstaller --onefile --noconsole main.py

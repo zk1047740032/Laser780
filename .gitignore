@@ -1,0 +1,26 @@
+# IDE 相关
+.vs/
+*.suo
+*.user
+*.json
+.trae
+
+# Python 虚拟环境
+.venv/
+venv/
+env/
+
+# Python 编译缓存
+__pycache__/
+*.py[cod]
+
+# 构建和分发目录
+build/
+dist/
+*.exe
+*.pkg
+
+# 可能的本地数据库/缓存文件
+*.db
+*.sqlite
+*.sqlite3
