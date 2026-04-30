@@ -152,11 +152,11 @@ class Laser780_UIAuto:
             self.log("[上位机] 关闭激光器失败：未连接窗口 (self.win is None)")
             return False
         try:
-            self.log("[上位机] 正在点击 On/OFF 按钮关闭激光器...")
-            button = self.win.child_window(auto_id="button_OnOFF", class_name="WindowsForms10.Window.8.app.0.141b42a_r7_ad1")
+            self.log("[上位机] 准备关闭激光器...")
+            button = self.win.child_window(auto_id="button_OnOFF", class_name="WindowsForms10.BUTTON.app.0.141b42a_r7_ad1")
             if button.is_enabled():
                 button.click()
-                self.log("[上位机] 已点击 On/OFF 按钮")
+                self.log("[上位机] 已关闭激光器")
                 return True
             else:
                 self.log("[上位机] On/OFF 按钮当前不可用")
@@ -290,7 +290,7 @@ class LaserMeterApp:
         meter_count_spin.pack(side=tk.RIGHT)
         ttk.Label(meter_count_frame, text="(1-8)").pack(side=tk.RIGHT, padx=(0, 5))
 
-        settings_frame = ttk.LabelFrame(parent, text="采集参数", padding=10)
+        settings_frame = ttk.LabelFrame(parent, text="监控参数", padding=10)
         settings_frame.pack(fill=tk.X, pady=(0, 10))
 
         runtime_frame = ttk.Frame(settings_frame)
@@ -333,9 +333,9 @@ class LaserMeterApp:
         button_frame = ttk.Frame(parent)
         button_frame.pack(pady=20)
 
-        self.start_button = ttk.Button(button_frame, text="开始采集", command=self._start_collection)
+        self.start_button = ttk.Button(button_frame, text="开始监控", command=self._start_monitor)
         self.start_button.pack(side=tk.LEFT, padx=5)
-        self.stop_button = ttk.Button(button_frame, text="停止采集", command=self._stop_collection, state=tk.DISABLED)
+        self.stop_button = ttk.Button(button_frame, text="停止监控", command=self._stop_monitor, state=tk.DISABLED)
         self.stop_button.pack(side=tk.LEFT, padx=5)
 
         status_frame = ttk.LabelFrame(parent, text="状态信息", padding=10)
@@ -371,7 +371,7 @@ class LaserMeterApp:
         self.log_text.tag_config("SYSTEM", foreground="blue")
 
         self._log_message("程序已初始化", "SYSTEM")
-        self._log_message("请设置参数后点击开始采集", "INFO")
+        self._log_message("请设置参数后点击开始监控", "INFO")
 
     def _log_message(self, message, level="INFO"):
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -388,7 +388,7 @@ class LaserMeterApp:
         if file_path:
             self.file_path_var.set(file_path)
 
-    def _start_collection(self):
+    def _start_monitor(self):
         if not PYW_AVAILABLE:
             messagebox.showerror("错误", "pywinauto未正确安装，无法继续")
             return
@@ -425,7 +425,7 @@ class LaserMeterApp:
         runtime_hours = self.runtime_var.get()
         interval_seconds = self.interval_var.get()
 
-        self._log_message(f"开始采集任务 (运行时长: {runtime_hours}h, 间隔: {interval_seconds}s, 功率计: {meter_count}个)", "SUCCESS")
+        self._log_message(f"开始监控任务 (运行时长: {runtime_hours}h, 间隔: {interval_seconds}s, 功率计: {meter_count}个)", "SUCCESS")
         self._log_message(f"数据将保存至: {file_path}", "INFO")
 
         self.running = True
@@ -440,13 +440,13 @@ class LaserMeterApp:
         self.warning_label.config(text="状态正常", bg="green")
         self.start_button.config(state=tk.DISABLED)
         self.stop_button.config(state=tk.NORMAL)
-        self.status_label.config(text="状态: 采集中...", foreground="green")
+        self.status_label.config(text="状态: 监控中...", foreground="green")
 
-        self.collection_thread = Thread(target=self._collection_worker, args=(file_path, runtime_hours * 3600, interval_seconds, meter_count))
+        self.collection_thread = Thread(target=self._monitor_worker, args=(file_path, runtime_hours * 3600, interval_seconds, meter_count))
         self.collection_thread.daemon = True
         self.collection_thread.start()
 
-    def _collection_worker(self, file_path, runtime_seconds, interval, meter_count):
+    def _monitor_worker(self, file_path, runtime_seconds, interval, meter_count):
         try:
             with open(file_path, 'w', newline='', encoding='utf-8-sig') as f:
                 writer = csv.writer(f)
@@ -554,12 +554,12 @@ class LaserMeterApp:
                             time.sleep(min(0.1, sleep_time))
                             sleep_time -= 0.1
 
-            self.root.after(0, lambda: self._log_message("采集任务完成", "SUCCESS"))
+            self.root.after(0, lambda: self._log_message("监控任务完成", "SUCCESS"))
 
         except Exception as e:
-            self.root.after(0, lambda: self._log_message(f"采集出错: {str(e)}", "ERROR"))
+            self.root.after(0, lambda: self._log_message(f"监控出错: {str(e)}", "ERROR"))
         finally:
-            self.root.after(0, self._on_collection_stop)
+            self.root.after(0, self._on_monitor_stop)
 
     def _update_status(self):
         if self.start_time:
@@ -572,23 +572,23 @@ class LaserMeterApp:
             winsound.Beep(2600, 2000)
             #winsound.Beep(1800, 300)
 
-    def _stop_collection(self):
-        self._log_message("正在停止采集...", "WARNING")
+    def _stop_monitor(self):
+        self._log_message("正在停止监控...", "WARNING")
         self.stop_event.set()
         self.running = False
         self.alarm_running = False
 
-    def _on_collection_stop(self):
+    def _on_monitor_stop(self):
         self.running = False
         self.start_button.config(state=tk.NORMAL)
         self.stop_button.config(state=tk.DISABLED)
         self.status_label.config(text="状态: 已停止", foreground="red")
-        self._log_message("采集已停止", "SYSTEM")
+        self._log_message("监控已停止", "SYSTEM")
         self.alarm_thread = None
 
     def _on_closing(self):
         if self.running:
-            self._log_message("正在停止采集...", "WARNING")
+            self._log_message("正在停止监控...", "WARNING")
             self.running = False
             self.stop_event.set()
             self.alarm_running = False
