@@ -237,6 +237,9 @@ class LaserMeterApp:
         self.alarm_threshold = 0.1
         self.alarm_thread = None
         self.alarm_running = False
+        self.pause_event = Event()
+        self.total_paused_seconds = 0
+        self.pause_start_time = None
 
         self._setup_ui()
         self._load_config()
@@ -341,12 +344,14 @@ class LaserMeterApp:
         button_frame = ttk.Frame(parent)
         button_frame.pack(pady=20)
 
-        self.start_button = ttk.Button(button_frame, text="开始监控", command=self._start_monitor)
-        self.start_button.pack(side=tk.LEFT, padx=5)
-        self.stop_button = ttk.Button(button_frame, text="停止监控", command=self._stop_monitor, state=tk.DISABLED)
-        self.stop_button.pack(side=tk.LEFT, padx=5)
-        self.save_button = ttk.Button(button_frame, text="保存参数", command=self._save_config)
-        self.save_button.pack(side=tk.LEFT, padx=5)
+        self.start_button = ttk.Button(button_frame, text="开始监控", command=self._start_monitor, width=8)
+        self.start_button.pack(side=tk.LEFT, padx=2)
+        self.continue_button = ttk.Button(button_frame, text="继续", command=self._continue_monitor, state=tk.DISABLED, width=8)
+        self.continue_button.pack(side=tk.LEFT, padx=2)
+        self.stop_button = ttk.Button(button_frame, text="停止监控", command=self._stop_monitor, state=tk.DISABLED, width=8)
+        self.stop_button.pack(side=tk.LEFT, padx=2)
+        self.save_button = ttk.Button(button_frame, text="保存参数", command=self._save_config, width=8)
+        self.save_button.pack(side=tk.LEFT, padx=2)
 
         status_frame = ttk.LabelFrame(parent, text="状态信息", padding=10)
         status_frame.pack(fill=tk.BOTH, expand=True)
@@ -491,8 +496,12 @@ class LaserMeterApp:
         self.warning_delay_minutes = self.warning_delay_var.get()
         self.alarm_threshold = self.alarm_threshold_var.get()
         self.laser_off_clicked = False
+        self.pause_event.set()
+        self.total_paused_seconds = 0
+        self.pause_start_time = None
         self.warning_label.config(text="状态正常", bg="green")
         self.start_button.config(state=tk.DISABLED)
+        self.continue_button.config(state=tk.DISABLED)
         self.stop_button.config(state=tk.NORMAL)
         self.status_label.config(text="状态: 监控中...", foreground="green")
 
@@ -519,11 +528,44 @@ class LaserMeterApp:
                     csv_header.append(f"光学功率{i}")
                 writer.writerow(csv_header)
 
-                start_time = time.time()
+                worker_start = time.time()
+                worker_paused_total = 0.0
 
-                while self.running and (time.time() - start_time) < runtime_seconds:
+                while self.running:
+                    effective_elapsed = time.time() - worker_start - worker_paused_total
+                    if effective_elapsed >= runtime_seconds:
+                        break
+
                     if self.stop_event.is_set():
                         break
+
+                    if self.warning_active and not self.laser_off_clicked:
+                        elapsed_since_warning = time.time() - self.warning_time
+                        remaining_seconds = self.warning_delay_minutes * 60 - elapsed_since_warning
+                        if remaining_seconds <= 0:
+                            self.root.after(0, lambda:
+                                self._log_message(f"延迟时间已到，正在关闭激光器...", "ERROR"))
+                            if self.laser.laser_off():
+                                self.laser_off_clicked = True
+                                self.alarm_running = False
+                                self.root.after(0, lambda:
+                                    self.warning_label.config(text="已关闭激光器", bg="red"))
+                                self.root.after(0, lambda:
+                                    self._log_message("激光器已关闭", "ERROR"))
+                            else:
+                                self.root.after(0, lambda:
+                                    self._log_message("激光器关闭失败", "ERROR"))
+                        else:
+                            self.root.after(0, lambda rem=int(remaining_seconds):
+                                self.warning_label.config(text=f"等待关闭({rem}秒)", bg="orange"))
+
+                    if not self.pause_event.is_set():
+                        pause_begin = time.time()
+                        self.pause_event.wait(timeout=1.0)
+                        worker_paused_total += time.time() - pause_begin
+                        if not self.running or self.stop_event.is_set():
+                            break
+                        continue
 
                     loop_start_time = time.time()
 
@@ -546,36 +588,20 @@ class LaserMeterApp:
 
                     if low_power_indices and not self.warning_active:
                         self.warning_active = True
+                        self.pause_event.clear()
+                        self.pause_start_time = time.time()
                         self.warning_time = time.time()
                         low_str = ", ".join([f"P{i}" for i in low_power_indices])
                         self.root.after(0, lambda lows=low_str:
                             self._log_message(f"预警！检测到以下功率低于阈值({self.alarm_threshold}mW): {lows}", "ERROR"))
                         self.root.after(0, lambda:
                             self.warning_label.config(text="功率异常！等待关闭...", bg="red"))
+                        self.root.after(0, lambda:
+                            self.continue_button.config(state=tk.NORMAL))
                         if self.alarm_thread is None:
                             self.alarm_running = True
                             self.alarm_thread = Thread(target=self._play_alarm_sound, daemon=True)
                             self.alarm_thread.start()
-
-                    if self.warning_active and not self.laser_off_clicked:
-                        elapsed_since_warning = time.time() - self.warning_time
-                        remaining_seconds = self.warning_delay_minutes * 60 - elapsed_since_warning
-                        if remaining_seconds <= 0:
-                            self.root.after(0, lambda:
-                                self._log_message(f"延迟时间已到，正在关闭激光器...", "ERROR"))
-                            if self.laser.laser_off():
-                                self.laser_off_clicked = True
-                                self.alarm_running = False
-                                self.root.after(0, lambda:
-                                    self.warning_label.config(text="已关闭激光器", bg="red"))
-                                self.root.after(0, lambda:
-                                    self._log_message("激光器已关闭", "ERROR"))
-                            else:
-                                self.root.after(0, lambda:
-                                    self._log_message("激光器关闭失败", "ERROR"))
-                        else:
-                            self.root.after(0, lambda rem=int(remaining_seconds):
-                                self.warning_label.config(text=f"等待关闭({rem}秒)", bg="orange"))
 
                     data_row = [
                         timestamp,
@@ -617,7 +643,10 @@ class LaserMeterApp:
 
     def _update_status(self):
         if self.start_time:
-            elapsed = int(time.time() - self.start_time)
+            paused = 0
+            if self.pause_start_time is not None:
+                paused = time.time() - self.pause_start_time
+            elapsed = int(time.time() - self.start_time - self.total_paused_seconds - paused)
             self.elapsed_label.config(text=f"已运行: {elapsed} 秒")
         self.data_count_label.config(text=f"已采集: {self.data_count} 条数据")
 
@@ -625,6 +654,25 @@ class LaserMeterApp:
         while self.alarm_running and self.running:
             winsound.Beep(2600, 2000)
             #winsound.Beep(1800, 300)
+
+    def _continue_monitor(self):
+        """继续按钮回调：清空报警状态，恢复数据采集和计时"""
+        self._log_message("用户点击继续，恢复监控...", "INFO")
+
+        if self.pause_start_time is not None:
+            self.total_paused_seconds += time.time() - self.pause_start_time
+            self.pause_start_time = None
+
+        self.warning_active = False
+        self.warning_time = None
+        self.laser_off_clicked = False
+        self.alarm_running = False
+        self.pause_event.set()
+        self.warning_label.config(text="状态正常", bg="green")
+        self.continue_button.config(state=tk.DISABLED)
+        self.status_label.config(text="状态: 监控中...", foreground="green")
+
+        self._log_message("报警已解除，监控已恢复", "SUCCESS")
 
     def _stop_monitor(self):
         self._log_message("正在停止监控...", "WARNING")
@@ -634,8 +682,12 @@ class LaserMeterApp:
 
     def _on_monitor_stop(self):
         self.running = False
+        self.alarm_running = False
+        self.pause_event.set()
+        self.warning_active = False
         self.start_button.config(state=tk.NORMAL)
         self.stop_button.config(state=tk.DISABLED)
+        self.continue_button.config(state=tk.DISABLED)
         self.status_label.config(text="状态: 已停止", foreground="red")
         self._log_message("监控已停止", "SYSTEM")
         self.alarm_thread = None
