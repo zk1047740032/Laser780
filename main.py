@@ -1,6 +1,8 @@
 import os
 import re
 import csv
+import json
+import sys
 import time
 import tkinter as tk
 import winsound
@@ -56,7 +58,7 @@ class Laser780_UIAuto:
             self.log("[上位机] 电流1读取失败：未连接窗口 (self.win is None)")
             return None
         try:
-            label = self.win.child_window(auto_id="Label_current", class_name="WindowsForms10.STATIC.app.0.141b42a_r7_ad1")
+            label = self.win.child_window(auto_id="Label_current")
             txt = label.window_text()
             return float(txt)
         except Exception as e:
@@ -68,7 +70,7 @@ class Laser780_UIAuto:
             self.log("[上位机] 电流2读取失败：未连接窗口 (self.win is None)")
             return None
         try:
-            label = self.win.child_window(auto_id="label_current2", class_name="WindowsForms10.STATIC.app.0.141b42a_r7_ad1")
+            label = self.win.child_window(auto_id="label_current2")
             txt = label.window_text()
             return float(txt)
         except Exception as e:
@@ -80,7 +82,7 @@ class Laser780_UIAuto:
             self.log("[上位机] Temperature_Act读取失败：未连接窗口 (self.win is None)")
             return None
         try:
-            label = self.win.child_window(auto_id="Label_Temperature", class_name="WindowsForms10.STATIC.app.0.141b42a_r7_ad1")
+            label = self.win.child_window(auto_id="Label_Temperature")
             txt = label.window_text()
             return float(txt)
         except Exception as e:
@@ -92,7 +94,7 @@ class Laser780_UIAuto:
             self.log("[上位机] Diode1_Temp读取失败：未连接窗口 (self.win is None)")
             return None
         try:
-            label = self.win.child_window(auto_id="label_DiodeTemp", class_name="WindowsForms10.STATIC.app.0.141b42a_r7_ad1")
+            label = self.win.child_window(auto_id="label_DiodeTemp")
             txt = label.window_text()
             return float(txt)
         except Exception as e:
@@ -104,7 +106,7 @@ class Laser780_UIAuto:
             self.log("[上位机] Power1读取失败：未连接窗口 (self.win is None)")
             return None
         try:
-            label = self.win.child_window(auto_id="label_Wavelength", class_name="WindowsForms10.STATIC.app.0.141b42a_r7_ad1")
+            label = self.win.child_window(auto_id="label_Wavelength")
             txt = label.window_text()
             return float(txt)
         except Exception as e:
@@ -116,7 +118,7 @@ class Laser780_UIAuto:
             self.log("[上位机] Power2读取失败：未连接窗口 (self.win is None)")
             return None
         try:
-            label = self.win.child_window(auto_id="label_HV", class_name="WindowsForms10.STATIC.app.0.141b42a_r7_ad1")
+            label = self.win.child_window(auto_id="label_HV")
             txt = label.window_text()
             return float(txt)
         except Exception as e:
@@ -128,7 +130,7 @@ class Laser780_UIAuto:
             self.log("[上位机] Power读取失败：未连接窗口 (self.win is None)")
             return None
         try:
-            label = self.win.child_window(auto_id="label_Power", class_name="WindowsForms10.STATIC.app.0.141b42a_r7_ad1")
+            label = self.win.child_window(auto_id="label_Power")
             txt = label.window_text()
             return float(txt)
         except Exception as e:
@@ -140,7 +142,7 @@ class Laser780_UIAuto:
             self.log("[上位机] Box Temp读取失败：未连接窗口 (self.win is None)")
             return None
         try:
-            label = self.win.child_window(auto_id="labelBoxTemp", class_name="WindowsForms10.STATIC.app.0.141b42a_r7_ad1")
+            label = self.win.child_window(auto_id="labelBoxTemp")
             txt = label.window_text()
             return float(txt)
         except Exception as e:
@@ -153,7 +155,7 @@ class Laser780_UIAuto:
             return False
         try:
             self.log("[上位机] 准备关闭激光器...")
-            button = self.win.child_window(auto_id="button_OnOFF", class_name="WindowsForms10.BUTTON.app.0.141b42a_r7_ad1")
+            button = self.win.child_window(auto_id="button_OnOFF")
             if button.is_enabled():
                 button.click()
                 self.log("[上位机] 已关闭激光器")
@@ -209,10 +211,15 @@ class PowerReader:
 
 
 class LaserMeterApp:
+    if getattr(sys, 'frozen', False):
+        CONFIG_PATH = os.path.join(os.path.dirname(sys.executable), "config.json")
+    else:
+        CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+
     def __init__(self, root):
         self.root = root
         self.root.title("光纤-裸板780老化监控")
-        self.root.geometry("1000x1230")
+        self.root.geometry("1090x1230")
 
         self.running = False
         self.collection_thread = None
@@ -232,6 +239,7 @@ class LaserMeterApp:
         self.alarm_running = False
 
         self._setup_ui()
+        self._load_config()
 
     def _setup_ui(self):
         main_paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
@@ -337,6 +345,8 @@ class LaserMeterApp:
         self.start_button.pack(side=tk.LEFT, padx=5)
         self.stop_button = ttk.Button(button_frame, text="停止监控", command=self._stop_monitor, state=tk.DISABLED)
         self.stop_button.pack(side=tk.LEFT, padx=5)
+        self.save_button = ttk.Button(button_frame, text="保存参数", command=self._save_config)
+        self.save_button.pack(side=tk.LEFT, padx=5)
 
         status_frame = ttk.LabelFrame(parent, text="状态信息", padding=10)
         status_frame.pack(fill=tk.BOTH, expand=True)
@@ -387,6 +397,50 @@ class LaserMeterApp:
         )
         if file_path:
             self.file_path_var.set(file_path)
+
+    def _save_config(self):
+        config = {
+            "laser_path": self.laser_path_var.get(),
+            "laser_title": self.laser_title_var.get(),
+            "power_path": self.power_path_var.get(),
+            "meter_count": self.meter_count_var.get(),
+            "runtime_hours": self.runtime_var.get(),
+            "interval_seconds": self.interval_var.get(),
+            "warning_delay_minutes": self.warning_delay_var.get(),
+            "alarm_threshold": self.alarm_threshold_var.get(),
+        }
+        try:
+            with open(self.CONFIG_PATH, 'w', encoding='utf-8') as f:
+                json.dump(config, f, ensure_ascii=False, indent=2)
+            self._log_message("参数已保存到 config.json", "SUCCESS")
+        except Exception as e:
+            self._log_message(f"保存参数失败: {e}", "ERROR")
+
+    def _load_config(self):
+        if not os.path.exists(self.CONFIG_PATH):
+            return
+        try:
+            with open(self.CONFIG_PATH, 'r', encoding='utf-8') as f:
+                config = json.load(f)
+            if "laser_path" in config:
+                self.laser_path_var.set(config["laser_path"])
+            if "laser_title" in config:
+                self.laser_title_var.set(config["laser_title"])
+            if "power_path" in config:
+                self.power_path_var.set(config["power_path"])
+            if "meter_count" in config:
+                self.meter_count_var.set(config["meter_count"])
+            if "runtime_hours" in config:
+                self.runtime_var.set(config["runtime_hours"])
+            if "interval_seconds" in config:
+                self.interval_var.set(config["interval_seconds"])
+            if "warning_delay_minutes" in config:
+                self.warning_delay_var.set(config["warning_delay_minutes"])
+            if "alarm_threshold" in config:
+                self.alarm_threshold_var.set(config["alarm_threshold"])
+            self._log_message("已加载 config.json", "INFO")
+        except Exception as e:
+            self._log_message(f"加载 config.json 失败: {e}", "WARNING")
 
     def _start_monitor(self):
         if not PYW_AVAILABLE:
