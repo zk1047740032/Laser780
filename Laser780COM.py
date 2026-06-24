@@ -6,7 +6,7 @@ class Laser780:
     HEAD = 0x50
     TAIL = (0x0D, 0x0A)
     
-    def __init__(self, port='COM1', baudrate=115200, log_func=print):
+    def __init__(self, port='COM11', baudrate=115200, log_func=print):
         self.serial = serial.Serial(port, baudrate, timeout=1)
         self.log = log_func
     
@@ -197,7 +197,7 @@ class Laser780:
 
 # 使用示例
 if __name__ == '__main__':
-    laser = Laser780('COM9', 115200)
+    laser = Laser780('COM11', 115200)
     
     print("读取电流1:", laser.Current1_Act())
     print("读取电流2:", laser.Current2_Act())
