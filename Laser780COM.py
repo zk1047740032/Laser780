@@ -207,22 +207,3 @@ if __name__ == '__main__':
     print("读取Power2:", laser.Power2())
     print("读取Power3:", laser.Power3())
     print("读取箱温度:", laser.Box_Temp())
-
-"""
-(.venv) PS D:\Coding\Project\Laser780> & d:/Coding/Project/Laser780/.venv/Scripts/python.exe d:/Coding/Project/Laser780/Laser780COM.py
-Traceback (most recent call last):
-  File "d:\Coding\Project\Laser780\Laser780COM.py", line 200, in <module>
-    laser = Laser780('COM9', 115200)
-  File "d:\Coding\Project\Laser780\Laser780COM.py", line 10, in __init__
-    self.serial = serial.Serial(port, baudrate, timeout=1)
-                  ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "D:\Coding\Project\Laser780\.venv\Lib\site-packages\serial\serialwin32.py", line 33, in __init__
-    super(Serial, self).__init__(*args, **kwargs)
-    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
-  File "D:\Coding\Project\Laser780\.venv\Lib\site-packages\serial\serialutil.py", line 244, in __init__
-    self.open()
-    ~~~~~~~~~^^
-  File "D:\Coding\Project\Laser780\.venv\Lib\site-packages\serial\serialwin32.py", line 64, in open
-    raise SerialException("could not open port {!r}: {!r}".format(self.portstr, ctypes.WinError()))
-serial.serialutil.SerialException: could not open port 'COM9': PermissionError(13, '拒绝访问。', None, 5)
-"""
