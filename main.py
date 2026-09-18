@@ -1,3 +1,7 @@
+"""
+v1：GUI读取
+"""
+
 import os
 import re
 import csv
