@@ -49,7 +49,7 @@ class Laser780:
     
     def parse_query_response(self, response: bytes):
         """解析0xA9查询回复"""
-        if len(response) < 49:  # 最小长度验证
+        if len(response) != 49:
             self.log(f"[串口] 响应长度不足: {len(response)}")
             return None
         
@@ -57,6 +57,12 @@ class Laser780:
         data_length = response[4]
         if data_length != 40:
             self.log(f"[串口] 数据长度异常: {data_length}")
+            return None
+        if response[:4] != bytes([self.HEAD, 0x00, 0x64, 0xB7]) or response[-2:] != bytes(self.TAIL):
+            self.log("[串口] 响应帧头、地址、命令或帧尾异常")
+            return None
+        if bytes(self.calculate_crc(response[1:-4])) != response[-4:-2]:
+            self.log("[串口] 响应校验失败")
             return None
         
         data = response[5:5+data_length]
@@ -76,8 +82,8 @@ class Laser780:
                 'current_on': data[13],
                 
                 # 实际值
-                'current_backup_act': struct.unpack('>H', data[14:16])[0],
-                'temp_diode_act': struct.unpack('>H', data[16:18])[0] / 100,
+                'current_backup_act': struct.unpack('>H', bytes([data[14], data[17]]))[0],
+                'temp_diode_act': struct.unpack('>H', data[15:17])[0] / 100,
                 'temp_grating_act': struct.unpack('>H', data[18:20])[0] / 100,
                 'temp_grating_flag': data[20],
                 'temp_case': struct.unpack('>H', data[21:23])[0] / 100,  # Box Temp
@@ -87,7 +93,7 @@ class Laser780:
                 # 其他
                 'hours': (data[26] << 16) | (data[27] << 8) | data[28],
                 'minutes': data[29],
-                'pd1': struct.unpack('>H', data[32:34])[0],
+                'pd1': (data[31] << 16) | (data[32] << 8) | data[33],
                 'pd2': struct.unpack('>H', data[34:36])[0],
                 'power_pd': struct.unpack('>H', data[36:38])[0],
                 'untidrift_mode': data[38],

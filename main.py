@@ -6,13 +6,16 @@ import os
 import re
 import csv
 import json
+import math
 import sys
 import time
+import tempfile
 import tkinter as tk
 import winsound
 from tkinter import ttk, filedialog, messagebox
 from datetime import datetime
-from threading import Thread, Event
+from threading import Thread, Event, RLock, current_thread
+from queue import Queue, Empty
 
 try:
     from pywinauto.application import Application
@@ -199,14 +202,18 @@ class PowerReader:
     def read_power(self):
         if not self.table_control:
             return [None] * self.meter_count
-        children = self.table_control.children()
+        try:
+            children = self.table_control.children()
+        except Exception as e:
+            self.log(f"[功率计] 读取失败: {e}")
+            return [None] * self.meter_count
         results = []
         i = 4
         while i + 2 < len(children) and len(results) < self.meter_count:
-            val = children[i + 1].window_text()
             try:
-                results.append(float(val))
-            except:
+                val = float(children[i + 1].window_text())
+                results.append(val if math.isfinite(val) else None)
+            except Exception:
                 results.append(None)
             i += 3
         while len(results) < self.meter_count:
@@ -222,6 +229,9 @@ class LaserMeterApp:
 
     def __init__(self, root):
         self.root = root
+        self._ui_thread = current_thread()
+        self._ui_queue = Queue()
+        self._closing = False
         self.root.title("光纤-裸板780老化监控")
         self.root.geometry("1090x1230")
 
@@ -235,6 +245,7 @@ class LaserMeterApp:
         self.power_reader = None
 
         self.warning_active = False
+        self._warning_lock = RLock()
         self.warning_time = None
         self.warning_delay_minutes = 10
         self.laser_off_clicked = False
@@ -247,6 +258,7 @@ class LaserMeterApp:
 
         self._setup_ui()
         self._load_config()
+        self.root.after(50, self._drain_ui)
 
     def _setup_ui(self):
         main_paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
@@ -393,10 +405,32 @@ class LaserMeterApp:
         self._log_message("请设置参数后点击开始监控", "INFO")
 
     def _log_message(self, message, level="INFO"):
+        if current_thread() is not self._ui_thread:
+            self._post_ui(lambda: self._log_message(message, level))
+            return
         timestamp = datetime.now().strftime("%H:%M:%S")
         log_line = f"[{timestamp}] [{level}] {message}\n"
         self.log_text.insert(tk.END, log_line, level)
         self.log_text.see(tk.END)
+
+    def _post_ui(self, callback):
+        """工作线程只投递消息，不调用 Tk。"""
+        if not self._closing:
+            self._ui_queue.put(callback)
+
+    def _drain_ui(self):
+        if self._closing:
+            return
+        for _ in range(200):
+            try:
+                callback = self._ui_queue.get_nowait()
+            except Empty:
+                break
+            try:
+                callback()
+            except Exception as e:
+                self._log_message(f"界面更新失败: {e}", "ERROR")
+        self.root.after(50, self._drain_ui)
 
     def _browse_file(self):
         file_path = filedialog.asksaveasfilename(
@@ -408,28 +442,43 @@ class LaserMeterApp:
             self.file_path_var.set(file_path)
 
     def _save_config(self):
-        config = {
-            "laser_path": self.laser_path_var.get(),
-            "laser_title": self.laser_title_var.get(),
-            "power_path": self.power_path_var.get(),
-            "meter_count": self.meter_count_var.get(),
-            "runtime_hours": self.runtime_var.get(),
-            "interval_seconds": self.interval_var.get(),
-            "warning_delay_minutes": self.warning_delay_var.get(),
-            "alarm_threshold": self.alarm_threshold_var.get(),
-        }
+        temp_path = None
         try:
-            with open(self.CONFIG_PATH, 'w', encoding='utf-8') as f:
-                json.dump(config, f, ensure_ascii=False, indent=2)
+            config = {
+                "laser_path": self.laser_path_var.get(),
+                "laser_title": self.laser_title_var.get(),
+                "power_path": self.power_path_var.get(),
+                "meter_count": self.meter_count_var.get(),
+                "runtime_hours": self.runtime_var.get(),
+                "interval_seconds": self.interval_var.get(),
+                "warning_delay_minutes": self.warning_delay_var.get(),
+                "alarm_threshold": self.alarm_threshold_var.get(),
+            }
+            existing = {}
+            if os.path.exists(self.CONFIG_PATH):
+                with open(self.CONFIG_PATH, 'r', encoding='utf-8-sig') as f:
+                    existing = json.load(f)
+                if not isinstance(existing, dict):
+                    raise ValueError("已有配置顶层不是 JSON 对象")
+            existing.update(config)
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', delete=False,
+                                             dir=os.path.dirname(self.CONFIG_PATH),
+                                             suffix='.tmp') as f:
+                temp_path = f.name
+                json.dump(existing, f, ensure_ascii=False, indent=2, allow_nan=False)
+            os.replace(temp_path, self.CONFIG_PATH)
             self._log_message("参数已保存到 config.json", "SUCCESS")
         except Exception as e:
             self._log_message(f"保存参数失败: {e}", "ERROR")
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
 
     def _load_config(self):
         if not os.path.exists(self.CONFIG_PATH):
             return
         try:
-            with open(self.CONFIG_PATH, 'r', encoding='utf-8') as f:
+            with open(self.CONFIG_PATH, 'r', encoding='utf-8-sig') as f:
                 config = json.load(f)
             if "laser_path" in config:
                 self.laser_path_var.set(config["laser_path"])
@@ -452,6 +501,8 @@ class LaserMeterApp:
             self._log_message(f"加载 config.json 失败: {e}", "WARNING")
 
     def _start_monitor(self):
+        if self.running or (self.collection_thread and self.collection_thread.is_alive()):
+            return
         if not PYW_AVAILABLE:
             messagebox.showerror("错误", "pywinauto未正确安装，无法继续")
             return
@@ -459,6 +510,24 @@ class LaserMeterApp:
         file_path = self.file_path_var.get()
         if not file_path:
             messagebox.showerror("错误", "请选择保存文件路径")
+            return
+
+        try:
+            meter_count = self.meter_count_var.get()
+            runtime_hours = self.runtime_var.get()
+            interval_seconds = self.interval_var.get()
+            warning_delay = self.warning_delay_var.get()
+            threshold = self.alarm_threshold_var.get()
+            if not (1 <= meter_count <= 8 and 1 <= runtime_hours <= 168
+                    and 1 <= interval_seconds <= 60 and 1 <= warning_delay <= 60
+                    and math.isfinite(threshold) and 0.01 <= threshold <= 10):
+                raise ValueError("监控参数超出界面标注的范围")
+            re.compile(self.laser_title_var.get())
+        except (ValueError, tk.TclError, re.error) as e:
+            messagebox.showerror("参数错误", str(e))
+            return
+        if os.path.exists(file_path) and not messagebox.askyesno(
+                "覆盖数据文件", "所选文件已存在，是否覆盖原有数据？"):
             return
 
         self._log_message("正在初始化设备连接...", "INFO")
@@ -469,7 +538,12 @@ class LaserMeterApp:
             log_func=self._log_message
         )
 
-        if not self.laser.start_or_connect():
+        try:
+            connected = self.laser.start_or_connect()
+        except Exception as e:
+            self._log_message(f"上位机连接失败: {e}", "ERROR")
+            return
+        if not connected:
             self._log_message("上位机连接失败", "ERROR")
             return
 
@@ -492,13 +566,13 @@ class LaserMeterApp:
         self._log_message(f"数据将保存至: {file_path}", "INFO")
 
         self.running = True
-        self.stop_event.clear()
+        self.stop_event = Event()
         self.data_count = 0
-        self.start_time = time.time()
+        self.start_time = time.monotonic()
         self.warning_active = False
         self.warning_time = None
-        self.warning_delay_minutes = self.warning_delay_var.get()
-        self.alarm_threshold = self.alarm_threshold_var.get()
+        self.warning_delay_minutes = warning_delay
+        self.alarm_threshold = threshold
         self.laser_off_clicked = False
         self.pause_event.set()
         self.total_paused_seconds = 0
@@ -532,46 +606,48 @@ class LaserMeterApp:
                     csv_header.append(f"光学功率{i}")
                 writer.writerow(csv_header)
 
-                worker_start = time.time()
+                worker_start = time.monotonic()
                 worker_paused_total = 0.0
 
                 while self.running:
-                    effective_elapsed = time.time() - worker_start - worker_paused_total
-                    if effective_elapsed >= runtime_seconds:
+                    effective_elapsed = time.monotonic() - worker_start - worker_paused_total
+                    if effective_elapsed >= runtime_seconds and not self.warning_active:
                         break
 
                     if self.stop_event.is_set():
                         break
 
-                    if self.warning_active and not self.laser_off_clicked:
-                        elapsed_since_warning = time.time() - self.warning_time
-                        remaining_seconds = self.warning_delay_minutes * 60 - elapsed_since_warning
-                        if remaining_seconds <= 0:
-                            self.root.after(0, lambda:
-                                self._log_message(f"延迟时间已到，正在关闭激光器...", "ERROR"))
-                            if self.laser.laser_off():
-                                self.laser_off_clicked = True
-                                self.alarm_running = False
-                                self.root.after(0, lambda:
-                                    self.warning_label.config(text="已关闭激光器", bg="red"))
-                                self.root.after(0, lambda:
-                                    self._log_message("激光器已关闭", "ERROR"))
+                    with self._warning_lock:
+                        if (self.warning_active and not self.laser_off_clicked
+                                and not self.stop_event.is_set()):
+                            elapsed_since_warning = time.monotonic() - self.warning_time
+                            remaining_seconds = self.warning_delay_minutes * 60 - elapsed_since_warning
+                            if remaining_seconds <= 0:
+                                self._post_ui(lambda:
+                                    self._log_message(f"延迟时间已到，正在关闭激光器...", "ERROR"))
+                                if self.laser.laser_off():
+                                    self.laser_off_clicked = True
+                                    self.alarm_running = False
+                                    self._post_ui(lambda:
+                                        self.warning_label.config(text="已关闭激光器", bg="red"))
+                                    self._post_ui(lambda:
+                                        self._log_message("激光器已关闭", "ERROR"))
+                                else:
+                                    self._post_ui(lambda:
+                                        self._log_message("激光器关闭失败", "ERROR"))
                             else:
-                                self.root.after(0, lambda:
-                                    self._log_message("激光器关闭失败", "ERROR"))
-                        else:
-                            self.root.after(0, lambda rem=int(remaining_seconds):
-                                self.warning_label.config(text=f"等待关闭({rem}秒)", bg="orange"))
+                                self._post_ui(lambda rem=int(remaining_seconds):
+                                    self.warning_label.config(text=f"等待关闭({rem}秒)", bg="orange"))
 
                     if not self.pause_event.is_set():
-                        pause_begin = time.time()
+                        pause_begin = time.monotonic()
                         self.pause_event.wait(timeout=1.0)
-                        worker_paused_total += time.time() - pause_begin
+                        worker_paused_total += time.monotonic() - pause_begin
                         if not self.running or self.stop_event.is_set():
                             break
                         continue
 
-                    loop_start_time = time.time()
+                    loop_start_time = time.monotonic()
 
                     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -585,26 +661,32 @@ class LaserMeterApp:
                     box_temp = self.laser.Box_Temp()
                     optical_powers = self.power_reader.read_power()
 
+                    if self.stop_event.is_set() or not self.running:
+                        break
+
                     low_power_indices = []
                     for i, p in enumerate(optical_powers):
-                        if p is None or (isinstance(p, (int, float)) and p < self.alarm_threshold):
+                        if (not isinstance(p, (int, float)) or not math.isfinite(p)
+                                or p < self.alarm_threshold):
                             low_power_indices.append(i + 1)
 
                     if low_power_indices and not self.warning_active:
                         self.warning_active = True
+                        self.laser_off_clicked = False
                         self.pause_event.clear()
-                        self.pause_start_time = time.time()
-                        self.warning_time = time.time()
+                        self.pause_start_time = time.monotonic()
+                        self.warning_time = time.monotonic()
                         low_str = ", ".join([f"P{i}" for i in low_power_indices])
-                        self.root.after(0, lambda lows=low_str:
+                        self._post_ui(lambda lows=low_str:
                             self._log_message(f"预警！检测到以下功率低于阈值({self.alarm_threshold}mW): {lows}", "ERROR"))
-                        self.root.after(0, lambda:
+                        self._post_ui(lambda:
                             self.warning_label.config(text="功率异常！等待关闭...", bg="red"))
-                        self.root.after(0, lambda:
+                        self._post_ui(lambda:
                             self.continue_button.config(state=tk.NORMAL))
-                        if self.alarm_thread is None:
-                            self.alarm_running = True
-                            self.alarm_thread = Thread(target=self._play_alarm_sound, daemon=True)
+                        self.alarm_running = True
+                        if self.alarm_thread is None or not self.alarm_thread.is_alive():
+                            self.alarm_thread = Thread(target=self._play_alarm_sound,
+                                                       args=(self.stop_event,), daemon=True)
                             self.alarm_thread.start()
 
                     data_row = [
@@ -625,57 +707,72 @@ class LaserMeterApp:
 
                     self.data_count += 1
                     power_str = ", ".join([f"P{i+1}:{p}" for i, p in enumerate(optical_powers) if p is not None])
-                    self.root.after(0, lambda c1=current1, c2=current2, t=temperature, ps=power_str:
+                    self._post_ui(lambda c1=current1, c2=current2, t=temperature, ps=power_str:
                         self._log_message(f"采集 -> 电流1: {c1}, 电流2: {c2}, 温度: {t}, {ps}", "SUCCESS"))
 
-                    self.root.after(0, self._update_status)
+                    self._post_ui(self._update_status)
 
-                    execution_time = time.time() - loop_start_time
+                    execution_time = time.monotonic() - loop_start_time
                     sleep_time = interval - execution_time
 
-                    if sleep_time > 0:
+                    if sleep_time > 0 and not self.warning_active:
                         while sleep_time > 0 and self.running and not self.stop_event.is_set():
                             time.sleep(min(0.1, sleep_time))
                             sleep_time -= 0.1
 
-            self.root.after(0, lambda: self._log_message("监控任务完成", "SUCCESS"))
+            self._post_ui(lambda: self._log_message("监控任务完成", "SUCCESS"))
 
         except Exception as e:
-            self.root.after(0, lambda: self._log_message(f"监控出错: {str(e)}", "ERROR"))
+            self._post_ui(lambda error=str(e): self._log_message(f"监控出错: {error}", "ERROR"))
         finally:
-            self.root.after(0, self._on_monitor_stop)
+            self._post_ui(self._on_monitor_stop)
 
     def _update_status(self):
         if self.start_time:
             paused = 0
             if self.pause_start_time is not None:
-                paused = time.time() - self.pause_start_time
-            elapsed = int(time.time() - self.start_time - self.total_paused_seconds - paused)
+                paused = time.monotonic() - self.pause_start_time
+            elapsed = int(time.monotonic() - self.start_time - self.total_paused_seconds - paused)
             self.elapsed_label.config(text=f"已运行: {elapsed} 秒")
         self.data_count_label.config(text=f"已采集: {self.data_count} 条数据")
 
-    def _play_alarm_sound(self):
-        while self.alarm_running and self.running:
-            winsound.Beep(2600, 2000)
-            #winsound.Beep(1800, 300)
+    def _play_alarm_sound(self, stop_event=None):
+        stop_event = self.stop_event if stop_event is None else stop_event
+        while self.running and not stop_event.is_set():
+            if self.alarm_running:
+                try:
+                    winsound.Beep(2600, 2000)
+                except RuntimeError as e:
+                    self._log_message(f"报警声音播放失败: {e}", "ERROR")
+                    return
+            else:
+                stop_event.wait(0.1)
 
     def _continue_monitor(self):
-        """继续按钮回调：清空报警状态，恢复数据采集和计时"""
-        self._log_message("用户点击继续，恢复监控...", "INFO")
-
-        if self.pause_start_time is not None:
-            self.total_paused_seconds += time.time() - self.pause_start_time
-            self.pause_start_time = None
-
-        self.warning_active = False
-        self.warning_time = None
-        self.laser_off_clicked = False
-        self.alarm_running = False
-        self.pause_event.set()
+        """继续按钮回调：清空报警状态，恢复数据采集和计时。"""
+        if not self.running or self.stop_event.is_set() or not self.warning_active:
+            return
+        if not self._warning_lock.acquire(blocking=False):
+            self.continue_button.config(state=tk.DISABLED)
+            self.root.after(50, self._continue_monitor)
+            return
+        try:
+            if not self.running or self.stop_event.is_set() or not self.warning_active:
+                return
+            self._log_message("用户点击继续，恢复监控...", "INFO")
+            if self.pause_start_time is not None:
+                self.total_paused_seconds += time.monotonic() - self.pause_start_time
+                self.pause_start_time = None
+            self.warning_active = False
+            self.warning_time = None
+            self.laser_off_clicked = False
+            self.alarm_running = False
+            self.pause_event.set()
+        finally:
+            self._warning_lock.release()
         self.warning_label.config(text="状态正常", bg="green")
         self.continue_button.config(state=tk.DISABLED)
         self.status_label.config(text="状态: 监控中...", foreground="green")
-
         self._log_message("报警已解除，监控已恢复", "SUCCESS")
 
     def _stop_monitor(self):
@@ -683,9 +780,12 @@ class LaserMeterApp:
         self.stop_event.set()
         self.running = False
         self.alarm_running = False
+        self.pause_event.set()
+        self.continue_button.config(state=tk.DISABLED)
 
     def _on_monitor_stop(self):
         self.running = False
+        self.stop_event.set()
         self.alarm_running = False
         self.pause_event.set()
         self.warning_active = False
@@ -697,12 +797,18 @@ class LaserMeterApp:
         self.alarm_thread = None
 
     def _on_closing(self):
-        if self.running:
-            self._log_message("正在停止监控...", "WARNING")
-            self.running = False
-            self.stop_event.set()
-            self.alarm_running = False
-        self.root.destroy()
+        self._closing = True
+        self.running = False
+        self.stop_event.set()
+        self.pause_event.set()
+        self.alarm_running = False
+        self._finish_closing()
+
+    def _finish_closing(self):
+        if self.collection_thread and self.collection_thread.is_alive():
+            self.root.after(50, self._finish_closing)
+        else:
+            self.root.destroy()
 
 
 if __name__ == "__main__":

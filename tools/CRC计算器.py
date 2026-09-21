@@ -12,8 +12,6 @@
 """
 import sys
 
-sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-
 # 输入时随便用的分隔符(含中文全角空格/逗号,防止输入法状态带来的问题)
 SEPARATORS = ' \t,，、:：;；-_\u3000'
 FUNC_CODES = {0x03: '读保持寄存器', 0x04: '读输入寄存器',
@@ -42,7 +40,7 @@ def parse_bytes(text: str):
     out = bytearray()
     for tok in tokens:
         t = tok[2:] if tok[:2].lower() == '0x' else tok   # 去掉 0x 前缀
-        if not all(c in '0123456789abcdefABCDEF' for c in t):
+        if not t or not all(c in '0123456789abcdefABCDEF' for c in t):
             print(f'  ✗ "{tok}" 不是合法的十六进制')
             return None
         if len(t) > 2 and len(t) % 2:
@@ -56,6 +54,9 @@ def parse_bytes(text: str):
 
 
 def show(frame_part: bytes):
+    if len(frame_part) < 2:
+        print('  ✗ 指令至少需要从站地址和功能码两个字节')
+        return
     frame = frame_part + crc16(frame_part)
     crc_str = frame[-2:].hex(' ').upper()
     print(f'  CRC      : {crc_str}  (低字节在前)')
@@ -83,6 +84,8 @@ def show(frame_part: bytes):
 
 
 def main():
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     if len(sys.argv) > 1:                      # 命令行参数:算一次就退出
         data = parse_bytes(' '.join(sys.argv[1:]))
         if data:

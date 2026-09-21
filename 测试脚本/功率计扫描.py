@@ -9,12 +9,8 @@ import sys
 
 import serial
 
-sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-
-PORT = 'COM24'
+PORT = 'COM31'
 BAUD = 115200
-FULL = len(sys.argv) > 1 and sys.argv[1].lower() in ('full', '全')
-ADDRS = range(1, 101) if FULL else range(1, 9)   # 规则:SN 尾号 00X ↔ 地址 X
 
 
 def crc16(data: bytes) -> bytes:
@@ -33,7 +29,8 @@ def read_regs(ser, addr, start, count, timeout=0.2, fc=0x03):
     ser.reset_input_buffer()
     ser.write(req)
     resp = ser.read(5 + 2 * count)
-    if len(resp) >= 5 and resp[1] == fc and crc16(resp[:-2]) == resp[-2:]:
+    if (len(resp) == 5 + 2 * count and resp[:2] == bytes([addr, fc])
+            and resp[2] == 2 * count and crc16(resp[:-2]) == resp[-2:]):
         n = resp[2]
         return [int.from_bytes(resp[3 + i * 2: 5 + i * 2], 'big')
                 for i in range(n // 2)]
@@ -59,50 +56,59 @@ def fmt_mw(nw):
 
 
 def regs_to_str(regs):
-    return ''.join(chr(r >> 8) + chr(r & 0xFF) for r in regs).strip()
+    return ''.join(chr(r >> 8) + chr(r & 0xFF) for r in regs).strip(' \x00\t\r\n')
 
 
-ser = serial.Serial(PORT, BAUD, bytesize=8, parity='N', stopbits=1, timeout=0.2)
-print(f"扫描 {PORT} @ {BAUD} 8N1,地址范围 "
-      f"{'1~100(全扫)' if FULL else '1~8(点名)'} ...\n")
 
-found = {}
-for addr in ADDRS:
-    if read_regs(ser, addr, 0x0000, 2):   # 探测:读 DEV_TYPE+FW
-        info = read_regs(ser, addr, 0x0006, 16)   # DEV_NAME
-        sn = read_regs(ser, addr, 0x0016, 8)      # DEV_SN
-        nw = read_power_nw(ser, addr)             # 光功率
-        found[addr] = (
-            regs_to_str(info) if info else '?',
-            regs_to_str(sn) if sn else '?',
-            nw,
-        )
-        pw = f"{fmt_mw(nw)} mW" if nw is not None else "读取失败"
-        print(f"  地址 {addr:>3}: SN={found[addr][1]}  型号={found[addr][0]}  "
-              f"功率={pw}")
+def main():
+    FULL = len(sys.argv) > 1 and sys.argv[1].lower() in ('full', '全')
+    ADDRS = range(1, 101) if FULL else range(1, 9)   # 规则:SN 尾号 00X ↔ 地址 X
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    with serial.Serial(PORT, BAUD, bytesize=8, parity='N', stopbits=1, timeout=0.2) as ser:
+        print(f"扫描 {PORT} @ {BAUD} 8N1,地址范围 "
+              f"{'1~100(全扫)' if FULL else '1~8(点名)'} ...\n")
 
-ser.close()
+        found = {}
+        for addr in ADDRS:
+            if read_regs(ser, addr, 0x0000, 2):   # 探测:读 DEV_TYPE+FW
+                info = read_regs(ser, addr, 0x0006, 16)   # DEV_NAME
+                sn = read_regs(ser, addr, 0x0016, 8)      # DEV_SN
+                nw = read_power_nw(ser, addr)             # 光功率
+                found[addr] = (
+                    regs_to_str(info) if info else '?',
+                    regs_to_str(sn) if sn else '?',
+                    nw,
+                )
+                pw = f"{fmt_mw(nw)} mW" if nw is not None else "读取失败"
+                print(f"  地址 {addr:>3}: SN={found[addr][1]}  型号={found[addr][0]}  "
+                      f"功率={pw}")
 
-print(f"\n共发现 {len(found)} 台设备。")
-expected = list(range(1, 9))          # 规则:SN 尾号 00X ↔ 地址 X(2026-09-20 改址后)
-missing = [a for a in expected if a not in found]
-extra = [a for a in found if a not in expected]
-if missing:
-    print(f"✗ 缺少地址: {missing}")
-if extra:
-    print(f"! 计划外地址: {extra}")
-if not missing and not extra:
-    print(f"✓ 地址正好是 1~8 共 {len(expected)} 台")
 
-mismatch = [a for a in found
-            if found[a][1] != f'ED02269{a:03d}_PZ']
-if mismatch:
-    print(f"✗ 地址与 SN 不对应的: {[(a, found[a][1]) for a in mismatch]}")
-elif not extra:
-    print("✓ 每台 SN 尾号 = 地址,一一对应")
+        print(f"\n共发现 {len(found)} 台设备。")
+        expected = list(range(1, 9))          # 规则:SN 尾号 00X ↔ 地址 X(2026-09-20 改址后)
+        missing = [a for a in expected if a not in found]
+        extra = [a for a in found if a not in expected]
+        if missing:
+            print(f"✗ 缺少地址: {missing}")
+        if extra:
+            print(f"! 计划外地址: {extra}")
+        if not missing and not extra:
+            print(f"✓ 地址正好是 1~8 共 {len(expected)} 台")
 
-print("\n汇总(地址 | SN | 光功率 mW):")
-for a in sorted(found):
-    name, sn, nw = found[a]
-    pw = f"{fmt_mw(nw)}" if nw is not None else "读取失败"
-    print(f"  {a:>2}  |  {sn}  |  {pw}")
+        mismatch = [a for a in found
+                    if found[a][1] != f'ED02269{a:03d}_PZ']
+        if mismatch:
+            print(f"✗ 地址与 SN 不对应的: {[(a, found[a][1]) for a in mismatch]}")
+        elif not extra:
+            print("✓ 每台 SN 尾号 = 地址,一一对应")
+
+        print("\n汇总(地址 | SN | 光功率 mW):")
+        for a in sorted(found):
+            name, sn, nw = found[a]
+            pw = f"{fmt_mw(nw)}" if nw is not None else "读取失败"
+            print(f"  {a:>2}  |  {sn}  |  {pw}")
+
+
+if __name__ == "__main__":
+    main()

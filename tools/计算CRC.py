@@ -8,4 +8,4 @@ def crc16(data: bytes) -> bytes:
     return bytes([crc & 0xFF, crc >> 8])
 
 if __name__ == '__main__':
-    print(crc16(b'0A 04 00 29 00 02 00 B8'))
+    print(crc16(bytes.fromhex('0A 04 00 29 00 02')).hex(' ').upper())

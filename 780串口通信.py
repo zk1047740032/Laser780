@@ -48,13 +48,19 @@ class Laser780:
 
     def parse_query_response(self, response: bytes):
         """解析0xA9查询回复"""
-        if len(response) < 49:
+        if len(response) != 49:
             self.log(f"[串口] 响应长度不足: {len(response)}")
             return None
 
         data_length = response[4]
         if data_length != 40:
             self.log(f"[串口] 数据长度异常: {data_length}")
+            return None
+        if response[:4] != bytes([self.HEAD, 0x00, 0x64, 0xB7]) or response[-2:] != bytes(self.TAIL):
+            self.log("[串口] 响应帧头、地址、命令或帧尾异常")
+            return None
+        if bytes(self.calculate_crc(response[1:-4])) != response[-4:-2]:
+            self.log("[串口] 响应校验失败")
             return None
 
         data = response[5: 5+data_length]
@@ -100,6 +106,8 @@ class Laser780:
         try:
             response = self.query_params()
             params = self.parse_query_response(response)
+            if params is None:
+                return None
             print("读取电流1:", params.get('current_act'))
             print("读取电流2:", params.get('current_backup_act'))
             print("读取温度:", params.get('temp_grating_act'))
@@ -108,6 +116,7 @@ class Laser780:
             print("读取Power2:", params.get('pd2'))
             print("读取Power3:", params.get('power_pd'))
             print("读取箱温度:", params.get('temp_case'))
+            return params
         except Exception as e:
             self.log(f"[串口] 电流1读取失败: {e}")
             return None
