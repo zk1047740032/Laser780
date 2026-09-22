@@ -87,19 +87,19 @@ class MockLaserSerial(MockSerial):
 
     def _build_params(self):
         d = bytearray(40)
-        struct.pack_into(">H", d, 0, 2500)    # temp_diode_set
-        struct.pack_into(">H", d, 2, 3000)    # temp_grating_set
+        struct.pack_into(">H", d, 0, 25000)   # temp_diode_set，毫摄氏度
+        struct.pack_into(">H", d, 2, 30000)   # temp_grating_set，毫摄氏度
         struct.pack_into(">H", d, 4, 800)     # current_set
         struct.pack_into(">H", d, 6, 400)     # current_backup_set
         struct.pack_into(">H", d, 8, 100)     # power_set
         d[10], d[11], d[12] = 1, 1, 0
         d[13] = 1 if self.current_on else 0
         d[14] = 0x01                         # current_backup_act MSB（d17 是 LSB）
-        struct.pack_into(">H", d, 15, 2512)   # temp_diode_act
+        struct.pack_into(">H", d, 15, 25120)  # temp_diode_act，25.120 ℃
         d[17] = 0x91                           # current_backup_act LSB → 401
-        struct.pack_into(">H", d, 18, 3005)   # temp_grating_act
+        struct.pack_into(">H", d, 18, 30050)  # temp_grating_act，30.050 ℃
         d[20] = 0
-        struct.pack_into(">H", d, 21, 310)    # temp_case
+        struct.pack_into(">H", d, 21, 3100)   # temp_case，3.100 ℃
         struct.pack_into(">H", d, 23, 802)    # current_act
         d[25] = 0
         d[26], d[27], d[28] = 0, 1, 123       # hours

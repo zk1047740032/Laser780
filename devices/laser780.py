@@ -15,6 +15,7 @@ HEAD = 0x50
 M_ADD = 0x00
 S_ADD = 0x64
 TAIL = b"\x0d\x0a"
+TEMPERATURE_SCALE = 1000.0  # 协议温度为毫摄氏度；实机原始值 41013 表示 41.013 ℃
 
 # 指令 → 回复命令字
 _REPLY_CMD = {0xA9: 0xB7, 0xA8: 0xB8}
@@ -131,18 +132,18 @@ class Laser780:
         u16 = lambda a, b: struct.unpack(">H", d[a:b])[0]
         return {
             # 设置值
-            "temp_diode_set": u16(0, 2) / 100,
-            "temp_grating_set": u16(2, 4) / 100,
+            "temp_diode_set": u16(0, 2) / TEMPERATURE_SCALE,
+            "temp_grating_set": u16(2, 4) / TEMPERATURE_SCALE,
             "current_set": u16(4, 6),
             "current_backup_set": u16(6, 8),
             "power_set": u16(8, 10),
             "hv": d[10], "ps_on": d[11], "nr_on": d[12], "current_on": d[13],
             # 实际值（current_backup_act 取 d14 与 d17，字节交错为协议现状）
             "current_backup_act": struct.unpack(">H", bytes([d[14], d[17]]))[0],
-            "temp_diode_act": u16(15, 17) / 100,
-            "temp_grating_act": u16(18, 20) / 100,
+            "temp_diode_act": u16(15, 17) / TEMPERATURE_SCALE,
+            "temp_grating_act": u16(18, 20) / TEMPERATURE_SCALE,
             "temp_grating_flag": d[20],
-            "temp_case": u16(21, 23) / 100,
+            "temp_case": u16(21, 23) / TEMPERATURE_SCALE,
             "current_act": u16(23, 25),
             "current_flag": d[25],
             "hours": (d[26] << 16) | (d[27] << 8) | d[28],

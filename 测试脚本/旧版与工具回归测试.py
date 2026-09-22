@@ -60,7 +60,7 @@ class LegacyRegressionTests(unittest.TestCase):
             laser = module.Laser780.__new__(module.Laser780)
             laser.log = Mock()
             data = bytearray(40)
-            data[14:18] = bytes.fromhex("12 09 C4 34")
+            data[14:18] = bytes.fromhex("12 61 A8 34")
             data[31:34] = bytes.fromhex("01 23 45")
             payload = bytes([0, 0x64, 0xB7, 40]) + data
             frame = b"\x50" + payload + bytes(laser.calculate_crc(payload)) + b"\r\n"

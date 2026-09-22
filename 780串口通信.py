@@ -2,6 +2,8 @@ import serial
 import struct
 import time
 
+TEMPERATURE_SCALE = 1000.0  # 协议温度为毫摄氏度
+
 class Laser780:
     HEAD = 0x50
     TAIL = (0x0D, 0x0A)
@@ -68,8 +70,8 @@ class Laser780:
         try:
             params = {
                 # 设置值
-                "temp_diode_set": struct.unpack('>H', data[0:2])[0] / 100,
-                "temp_grating_set": struct.unpack('>H', data[2:4])[0] / 100,
+                "temp_diode_set": struct.unpack('>H', data[0:2])[0] / TEMPERATURE_SCALE,
+                "temp_grating_set": struct.unpack('>H', data[2:4])[0] / TEMPERATURE_SCALE,
                 'current_set': struct.unpack('>H', data[4:6])[0],
                 'current_backup_set': struct.unpack('>H', data[6:8])[0],
                 'power_set': struct.unpack('>H', data[8:10])[0],
@@ -80,10 +82,10 @@ class Laser780:
                 
                 # 实际值
                 'current_backup_act': struct.unpack('>H', bytes([data[14], data[17]]))[0],  # 字节20+23
-                'temp_diode_act':    struct.unpack('>H', data[15:17])[0] / 100,  
-                'temp_grating_act': struct.unpack('>H', data[18:20])[0] / 100,
+                'temp_diode_act': struct.unpack('>H', data[15:17])[0] / TEMPERATURE_SCALE,
+                'temp_grating_act': struct.unpack('>H', data[18:20])[0] / TEMPERATURE_SCALE,
                 'temp_grating_flag': data[20],
-                'temp_case': struct.unpack('>H', data[21:23])[0] / 100,  # Box Temp
+                'temp_case': struct.unpack('>H', data[21:23])[0] / TEMPERATURE_SCALE,
                 'current_act': struct.unpack('>H', data[23:25])[0],
                 'current_flag': data[25],
                 

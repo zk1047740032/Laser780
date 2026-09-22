@@ -113,14 +113,25 @@ class UiTests(unittest.TestCase):
             self.assertFalse(opener.called)
 
     def test_display_uses_hours_and_minutes_and_master_enabled_state(self):
-        self.window._on_laser_params({"hours": 379, "minutes": 45})
+        self.window._on_laser_params({"hours": 379, "minutes": 45,
+                                      "temp_grating_act": 41.013,
+                                      "temp_diode_act": 22.81,
+                                      "temp_case": 30.433})
         self.assertEqual(self.window.laser_tiles["hours"][0].value_label.text(), "379h45m")
+        self.assertEqual(self.window.laser_tiles["temp_grating_act"][0].value_label.text(), "41.013")
+        self.assertEqual(self.window.laser_tiles["temp_diode_act"][0].value_label.text(), "22.810")
+        self.assertEqual(self.window.laser_tiles["temp_case"][0].value_label.text(), "30.433")
         self.assertEqual(self.window.cards[9].status, "disabled")
         channel = self.window.channels[0]
         channel.enabled = False
         self.window._on_channel(channel, 2.0)
         self.assertEqual(self.window.cards[1].status, "disabled")
         self.assertEqual(self.window.cards[1].value_label.text(), "--")
+
+    def test_laser_power_tiles_show_milliwatt_unit(self):
+        labels = [label.text() for label in self.window.findChildren(main_v2.QLabel)]
+        for title in ("Power1 (mW)", "Power2 (mW)", "Power (mW)"):
+            self.assertIn(title, labels)
 
     def test_sn_mismatch_keeps_binding_and_aborts_start(self):
         self.window.mock_check.setChecked(False)

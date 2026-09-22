@@ -313,7 +313,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("光纤-裸板780老化监控 v2")
         avail = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(1560, avail.width() - 40), min(980, avail.height() - 60))
+        self.resize(min(1430, avail.width() - 40), min(980, avail.height() - 60))
 
         self.bridge = EngineBridge()
         self._connect_bridge()
@@ -508,12 +508,12 @@ class MainWindow(QMainWindow):
         tiles = [
             ("current_act", "电流1", "mA", None),
             ("current_backup_act", "电流2", "mA", None),
-            ("temp_grating_act", "温度", "℃", lambda v: f"{v:.2f}"),
-            ("temp_diode_act", "二极管1温度", "℃", lambda v: f"{v:.2f}"),
-            ("pd1", "Power1", "", None),
-            ("pd2", "Power2", "", None),
-            ("power_pd", "Power", "", None),
-            ("temp_case", "箱温度", "℃", lambda v: f"{v:.2f}"),
+            ("temp_grating_act", "温度", "℃", lambda v: f"{v:.3f}"),
+            ("temp_diode_act", "二极管1温度", "℃", lambda v: f"{v:.3f}"),
+            ("pd1", "Power1", "mW", None),
+            ("pd2", "Power2", "mW", None),
+            ("power_pd", "Power", "mW", None),
+            ("temp_case", "箱温度", "℃", lambda v: f"{v:.3f}"),
             ("hours", "累计运行", "", None),
         ]
         for i, (key, name, unit, fmt) in enumerate(tiles):

@@ -127,6 +127,17 @@ class CommunicationTests(unittest.TestCase):
         self.assertEqual(params["pd1"], 0x0138E8)
         self.assertEqual(len(serial.requests), 1)
 
+    def test_laser_temperature_uses_millidegree_scale_from_real_capture(self):
+        """复现实测 CSV 对应原始值，避免把 41.013 ℃再次解析成 410.13 ℃。"""
+        payload = bytearray(MockLaserSerial()._build_params())
+        struct.pack_into(">H", payload, 15, 22810)  # 22.810 ℃
+        struct.pack_into(">H", payload, 18, 41013)  # 41.013 ℃
+        struct.pack_into(">H", payload, 21, 30433)  # 30.433 ℃
+        params = self.laser(ScriptedSerial([laser_frame(0xB7, payload)])).query()
+        self.assertEqual(params["temp_diode_act"], 22.81)
+        self.assertEqual(params["temp_grating_act"], 41.013)
+        self.assertEqual(params["temp_case"], 30.433)
+
     def test_laser_rejects_bad_address_or_crc(self):
         payload = MockLaserSerial()._build_params()
         good = laser_frame(0xB7, payload)
