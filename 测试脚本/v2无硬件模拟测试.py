@@ -149,7 +149,7 @@ def main():
     check(len(rows) == engine.data_count + 1, "Excel 数据行数与采集计数一致")
     check(rows and len(rows[0]) == 17, "表头 17 列（时间+8 激光器参数+本主站8路功率）")
     check(rows and rows[-1][10] == "", "CH2 在 Excel 中留空")
-    check(any(r[11] == "0.05" for r in rows), "CH3 低功率值已记录（光学功率3列）")
+    check(any(r[11] == "0.05" for r in rows), "CH3 低功率值已记录（光功率3列）")
 
     print()
     if FAILURES:

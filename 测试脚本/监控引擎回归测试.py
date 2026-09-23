@@ -349,7 +349,7 @@ class MonitorTests(unittest.TestCase):
         for master in range(1, 5):
             rows = self.read_rows(f"主站{master}")
             self.assertEqual(len(rows[0]), 17)
-            self.assertEqual(rows[0][-1], f"光学功率{master * 8}")
+            self.assertEqual(rows[0][-1], f"光功率{master * 8}")
             self.assertEqual(len(rows), engine.data_count + 1)
 
     def test_laser_query_and_callback_exceptions_do_not_abort_collection(self):
@@ -487,7 +487,7 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.laser.off_calls, 0)
         self.assertIsNone(self.rec.warning)
         self.assertEqual(self.read_rows(), [["时间"] + [name for _, name in monitor.LASER_DATA_FIELDS]
-                                           + ["光学功率1"]])
+                                           + ["光功率1"]])
 
     def test_invalid_timing_or_threshold_rejected(self):
         for values in ({"runtime_hours": float("inf")}, {"interval_seconds": 0},

@@ -6,7 +6,7 @@ pywinauto 操控上位机），功能与 main.py 对齐（监控、Excel 分表�
 共 32 路功率计的独立控制。
 
 启动：python main_v2.py
-打包：pyinstaller --onefile --noconsole --name laser780_v2 main_v2.py
+打包：pyinstaller --noconfirm --clean main_v2.spec
 """
 
 import os
@@ -19,7 +19,7 @@ from datetime import datetime
 from html import escape
 
 from PyQt5.QtCore import QPointF, QRectF, Qt, QObject, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen
+from PyQt5.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
                              QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -1290,6 +1290,10 @@ def main():
         pass
     app = QApplication(sys.argv)
     app.setStyleSheet(QSS)
+    icon_base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    icon_path = os.path.join(icon_base, "assets", "laser780.ico")
+    if os.path.exists(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
     win = MainWindow()
     win.show()
     sys.exit(app.exec_())
@@ -1297,3 +1301,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+# .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean .\main_v2.spec

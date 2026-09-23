@@ -603,7 +603,7 @@ class LaserMeterApp:
                     "箱温度"
                 ]
                 for i in range(1, meter_count + 1):
-                    csv_header.append(f"光学功率{i}")
+                    csv_header.append(f"光功率{i}")
                 writer.writerow(csv_header)
 
                 worker_start = time.monotonic()

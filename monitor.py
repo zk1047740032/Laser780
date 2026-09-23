@@ -179,7 +179,7 @@ def _export_recording(connection, target_path):
             channel_numbers = structure[master]
             worksheet = workbook.add_worksheet(f"主站{master}")
             headers = (["时间"] + [name for _, name in LASER_DATA_FIELDS]
-                       + [f"光学功率{number}" for number in channel_numbers])
+                       + [f"光功率{number}" for number in channel_numbers])
             worksheet.write_row(0, 0, headers, header_format)
             worksheet.freeze_panes(1, 1)
             worksheet.autofilter(0, 0, 0, len(headers) - 1)
