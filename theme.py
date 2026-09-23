@@ -36,11 +36,12 @@ QWidget#pagePanel { background: %(bg)s; }
 QScrollArea { border: none; background: %(bg)s; }
 QGroupBox {
     background: %(card)s; border: 1px solid %(border)s; border-radius: 10px;
-    margin-top: 4px; padding: 26px 12px 10px 12px; font-weight: bold; font-size: 13px;
+    margin-top: 26px; padding: 12px; font-size: 13px;
 }
 QGroupBox::title {
-    subcontrol-origin: padding; subcontrol-position: top left;
-    left: 10px; background: %(card)s; color: #34495E;
+    subcontrol-origin: margin; subcontrol-position: top left;
+    left: 4px; padding: 0 2px 6px 2px; background: transparent;
+    color: #34495E; font-weight: bold; font-size: 14px;
 }
 QPushButton {
     background: %(card)s; border: 1px solid #CBD2DC; border-radius: 6px;

@@ -1,9 +1,10 @@
-"""界面回归测试：无硬件验证异步自检/取消、重复启动保护、串口回收、状态显示和波长写入。"""
+"""界面回归测试：无硬件验证异步自检/取消、功率曲线、串口回收、状态显示和波长写入。"""
 
 import os
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from pathlib import Path
+from datetime import datetime
 import sys
 import tempfile
 import threading
@@ -16,6 +17,7 @@ from PyQt5.QtWidgets import QApplication, QMessageBox
 import config
 import main_v2
 import monitor
+from 测试脚本.xlsx测试工具 import sheet_names
 
 
 class UiTests(unittest.TestCase):
@@ -64,7 +66,7 @@ class UiTests(unittest.TestCase):
         self.window._stop_monitor()
         self.wait_for(lambda: not self.window._buses and self.window.start_btn.isEnabled())
 
-    def test_start_stop_restart_preserves_csv_and_releases_ports(self):
+    def test_start_stop_restart_preserves_xlsx_and_releases_ports(self):
         self.start()
         first_path = Path(self.window.file_edit.text())
         laser = self.window._laser_dev
@@ -72,6 +74,8 @@ class UiTests(unittest.TestCase):
         self.assertFalse(self.window.file_edit.isEnabled())
         self.stop()
         first_bytes = first_path.read_bytes()
+        self.assertEqual(first_path.suffix, ".xlsx")
+        self.assertEqual(sheet_names(first_path), ["主站1"])
         self.assertFalse(laser.ser.is_open)
         self.assertTrue(all(not bus.ser.is_open for bus in buses))
         self.start()
@@ -103,7 +107,7 @@ class UiTests(unittest.TestCase):
 
     def test_invalid_ports_and_empty_channel_set_fail_before_io(self):
         with patch.object(main_v2, "open_devices") as opener:
-            self.window.master_rows[0][1].setCurrentText("com11")
+            self.window.master_rows[0][1].setCurrentText("COM11")
             self.window._start_monitor()
             self.assertFalse(opener.called)
             self.window.master_rows[0][1].setCurrentText("COM31")
@@ -112,12 +116,35 @@ class UiTests(unittest.TestCase):
             self.window._start_monitor()
             self.assertFalse(opener.called)
 
-    def test_display_uses_hours_and_minutes_and_master_enabled_state(self):
+    def test_non_xlsx_output_is_rejected_before_io(self):
+        self.window.file_edit.setText(str(Path(self.temp.name) / "data.csv"))
+        with patch.object(main_v2, "open_devices") as opener:
+            self.window._start_monitor()
+        self.assertFalse(opener.called)
+
+    def test_serial_ports_are_dropdowns_and_refresh_keeps_selection(self):
+        combos = [self.window.laser_com_edit] + [combo for _, combo in self.window.master_rows]
+        self.assertTrue(all(not combo.isEditable() for combo in combos))
+        self.assertEqual(main_v2.list_com_ports.call_count, 1)
+
+        main_v2.list_com_ports.return_value = ["COM3", "COM4"]
+        self.window._refresh_com_ports()
+
+        self.assertEqual(self.window.laser_com_edit.currentText(), "COM11")
+        self.assertIn("COM3", [self.window.laser_com_edit.itemText(i)
+                               for i in range(self.window.laser_com_edit.count())])
+        self.assertEqual(main_v2.list_com_ports.call_count, 2)
+
+    def test_laser_tiles_layout_values_and_master_enabled_state(self):
         self.window._on_laser_params({"hours": 379, "minutes": 45,
                                       "temp_grating_act": 41.013,
                                       "temp_diode_act": 22.81,
                                       "temp_case": 30.433})
-        self.assertEqual(self.window.laser_tiles["hours"][0].value_label.text(), "379h45m")
+        self.assertNotIn("hours", self.window.laser_tiles)
+        power1_tile = self.window.laser_tiles["pd1"][0]
+        grid = power1_tile.parentWidget().layout()
+        row, column, _, _ = grid.getItemPosition(grid.indexOf(power1_tile))
+        self.assertEqual((row, column), (1, 0))
         self.assertEqual(self.window.laser_tiles["temp_grating_act"][0].value_label.text(), "41.013")
         self.assertEqual(self.window.laser_tiles["temp_diode_act"][0].value_label.text(), "22.810")
         self.assertEqual(self.window.laser_tiles["temp_case"][0].value_label.text(), "30.433")
@@ -132,6 +159,35 @@ class UiTests(unittest.TestCase):
         labels = [label.text() for label in self.window.findChildren(main_v2.QLabel)]
         for title in ("Power1 (mW)", "Power2 (mW)", "Power (mW)"):
             self.assertIn(title, labels)
+
+    def test_power_curve_cards_store_samples_and_open_matching_dialog(self):
+        self.assertEqual(list(self.window.curve_cards), [1, 2, 3, 4])
+        timestamp = datetime(2026, 9, 22, 12, 34, 56)
+        powers = {ch: ch / 10 for ch in range(1, 33)}
+        powers[9] = float("nan")
+        self.window._on_sample(timestamp, powers)
+
+        self.assertEqual(self.window.power_history[1][-1], (timestamp, 0.1))
+        self.assertEqual(self.window.power_history[8][-1], (timestamp, 0.8))
+        self.assertEqual(self.window.power_history[9][-1], (timestamp, None))
+        self.assertIn("1 个采样点", self.window.curve_cards[1].count_label.text())
+        self.assertTrue(all(len(history) == 1
+                            for history in self.window.power_history.values()))
+
+        with patch.object(main_v2, "PowerCurveDialog") as dialog_class:
+            self.window.curve_cards[2].clicked.emit(2)
+        dialog_class.assert_called_once_with(2, self.window.power_history, self.window)
+        dialog_class.return_value.exec_.assert_called_once_with()
+
+    def test_power_curve_widget_renders_eight_channel_series(self):
+        timestamp = datetime(2026, 9, 22, 12, 0, 0)
+        self.window._on_sample(timestamp, {ch: float(ch) for ch in range(1, 9)})
+        dialog = main_v2.PowerCurveDialog(1, self.window.power_history, self.window)
+        dialog.show()
+        self.app.processEvents()
+        self.assertEqual(dialog.chart.channels, list(range(1, 9)))
+        self.assertFalse(dialog.chart.grab().isNull())
+        dialog.close()
 
     def test_sn_mismatch_keeps_binding_and_aborts_start(self):
         self.window.mock_check.setChecked(False)

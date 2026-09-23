@@ -1,13 +1,17 @@
 """监控业务引擎（与 UI 解耦，可无 GUI 独立运行/测试）
 
-职责：采集循环（激光器 0xA9 + 各主站并行轮询）、CSV 记录、
+职责：采集循环（激光器 0xA9 + 各主站并行轮询）、Excel 分表记录、
 低功率报警状态机（暂停计时/蜂鸣/倒计时/延时关停/继续）。
 线程模型：start() 后主循环一个线程 + 蜂鸣一个线程；
 每轮采集用线程池并行轮询各主站（4 个 COM 口互不阻塞）。
 """
 
-import csv
+import glob
+import json
 import math
+import os
+import sqlite3
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -27,7 +31,7 @@ STATE_WARNING = "warning"
 STATE_STOPPED = "stopped"
 STATE_FINISHED = "finished"
 
-LASER_CSV_FIELDS = [
+LASER_DATA_FIELDS = [
     ("current_act", "电流1"),
     ("current_backup_act", "电流2"),
     ("temp_grating_act", "温度"),
@@ -37,6 +41,204 @@ LASER_CSV_FIELDS = [
     ("power_pd", "Power"),
     ("temp_case", "箱温度"),
 ]
+
+
+class XlsxRecorder:
+    """逐轮持久化到 SQLite 日志，结束时原子导出多工作表 Excel。"""
+
+    MAX_ROWS = 1_048_576
+    JOURNAL_SUFFIX = ".recording.sqlite3"
+
+    def __init__(self, path, buses):
+        self.path = os.fspath(path)
+        buses_by_master = {bus.master: bus for bus in buses}
+        self.masters = sorted(buses_by_master)
+        self.channels = {
+            master: sorted(buses_by_master[master].channels,
+                           key=lambda c: getattr(c, "addr", c.ch))
+            for master in self.masters
+        }
+        self.journal_path = self.path + self.JOURNAL_SUFFIX
+        self.connection = None
+        self.sample_no = 0
+
+    def __enter__(self):
+        if os.path.exists(self.path) or os.path.exists(self.journal_path):
+            raise FileExistsError(f"数据文件已存在，拒绝覆盖: {self.path}")
+        try:
+            import xlsxwriter  # noqa: F401 - 启动前确认最终导出依赖可用
+        except ImportError:
+            raise RuntimeError("缺少 XlsxWriter，请先执行 pip install XlsxWriter") from None
+        self.connection = sqlite3.connect(self.journal_path)
+        self.connection.execute("PRAGMA journal_mode=DELETE")
+        self.connection.execute("PRAGMA synchronous=FULL")
+        self.connection.execute(
+            "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self.connection.execute(
+            "CREATE TABLE samples ("
+            "sample_no INTEGER NOT NULL, master INTEGER NOT NULL, timestamp TEXT NOT NULL, "
+            "laser_values TEXT NOT NULL, power_values TEXT NOT NULL, "
+            "PRIMARY KEY (sample_no, master))")
+        self.connection.execute(
+            "CREATE INDEX samples_by_master ON samples(master, sample_no)")
+        structure = {str(master): [c.ch for c in self.channels[master]]
+                     for master in self.masters}
+        self.connection.execute(
+            "INSERT INTO metadata(key, value) VALUES (?, ?)",
+            ("structure", json.dumps(structure, ensure_ascii=False)))
+        self.connection.commit()
+        return self
+
+    @staticmethod
+    def _number_or_blank(value):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value if math.isfinite(value) else None
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None if value in (None, "") else str(value)
+        return number if math.isfinite(number) else None
+
+    def write_sample(self, timestamp, params, results):
+        if self.sample_no + 1 >= self.MAX_ROWS:
+            raise OverflowError("采集数据超过 Excel 单表行数上限")
+        sample_no = self.sample_no + 1
+        laser_values = [self._number_or_blank((params or {}).get(key))
+                        for key, _ in LASER_DATA_FIELDS]
+        timestamp_text = timestamp.isoformat(sep=" ", timespec="seconds")
+        rows = []
+        for master in self.masters:
+            power_values = [self._number_or_blank(results.get(id(c)))
+                            for c in self.channels[master]]
+            rows.append((sample_no, master, timestamp_text,
+                         json.dumps(laser_values, ensure_ascii=False, allow_nan=False),
+                         json.dumps(power_values, ensure_ascii=False, allow_nan=False)))
+        with self.connection:
+            self.connection.executemany(
+                "INSERT INTO samples(sample_no, master, timestamp, laser_values, power_values) "
+                "VALUES (?, ?, ?, ?, ?)", rows)
+        self.sample_no = sample_no
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        export_error = None
+        if self.connection is not None:
+            try:
+                _export_recording(self.connection, self.path)
+            except Exception as error:
+                export_error = error
+            finally:
+                self.connection.close()
+                self.connection = None
+        if export_error is None:
+            os.remove(self.journal_path)
+        elif exc_type is None:
+            raise export_error
+        return False
+
+
+def _write_xlsx_value(worksheet, row, column, value, number_format):
+    if value is None:
+        return
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        result = worksheet.write_number(row, column, value, number_format)
+    else:
+        result = worksheet.write(row, column, value)
+    if result:
+        raise OSError(f"Excel 单元格写入失败，错误码 {result}")
+
+
+def _export_recording(connection, target_path):
+    """从已提交的持久化日志生成 Excel，并在同目录原子替换目标文件。"""
+    if os.path.exists(target_path):
+        raise FileExistsError(f"数据文件已存在，拒绝覆盖: {target_path}")
+    import xlsxwriter
+
+    structure_row = connection.execute(
+        "SELECT value FROM metadata WHERE key = 'structure'").fetchone()
+    if structure_row is None:
+        raise ValueError("恢复日志缺少主站结构信息")
+    structure = {int(master): channels
+                 for master, channels in json.loads(structure_row[0]).items()}
+    output_dir = os.path.dirname(os.path.abspath(target_path))
+    descriptor, temporary_path = tempfile.mkstemp(
+        prefix=".laser780-export-", suffix=".xlsx", dir=output_dir)
+    os.close(descriptor)
+    workbook = None
+    try:
+        workbook = xlsxwriter.Workbook(temporary_path, {"constant_memory": True})
+        header_format = workbook.add_format({
+            "bold": True, "font_color": "#FFFFFF", "bg_color": "#2D6CDF",
+            "align": "center", "valign": "vcenter", "border": 1,
+            "border_color": "#D9E2F3",
+        })
+        time_format = workbook.add_format({"num_format": "yyyy-mm-dd hh:mm:ss"})
+        number_format = workbook.add_format({"num_format": "0.######"})
+        for master in sorted(structure):
+            channel_numbers = structure[master]
+            worksheet = workbook.add_worksheet(f"主站{master}")
+            headers = (["时间"] + [name for _, name in LASER_DATA_FIELDS]
+                       + [f"光学功率{number}" for number in channel_numbers])
+            worksheet.write_row(0, 0, headers, header_format)
+            worksheet.freeze_panes(1, 1)
+            worksheet.autofilter(0, 0, 0, len(headers) - 1)
+            worksheet.set_row(0, 22)
+            worksheet.set_column(0, 0, 20, time_format)
+            worksheet.set_column(1, len(headers) - 1, 14, number_format)
+            cursor = connection.execute(
+                "SELECT timestamp, laser_values, power_values FROM samples "
+                "WHERE master = ? ORDER BY sample_no", (master,))
+            for row_index, (timestamp, laser_json, power_json) in enumerate(cursor, start=1):
+                if row_index >= XlsxRecorder.MAX_ROWS:
+                    raise OverflowError(f"主站{master}的数据超过 Excel 单表行数上限")
+                result = worksheet.write_datetime(
+                    row_index, 0, datetime.fromisoformat(timestamp), time_format)
+                if result:
+                    raise OSError(f"Excel 时间写入失败，错误码 {result}")
+                values = json.loads(laser_json) + json.loads(power_json)
+                for column, value in enumerate(values, start=1):
+                    _write_xlsx_value(worksheet, row_index, column, value, number_format)
+        workbook.close()
+        workbook = None
+        os.replace(temporary_path, target_path)
+    except Exception:
+        if workbook is not None:
+            try:
+                workbook.close()
+            except Exception:
+                pass
+        try:
+            os.remove(temporary_path)
+        except OSError:
+            pass
+        raise
+
+
+def find_recording_journals(directory):
+    return sorted(glob.glob(os.path.join(os.fspath(directory),
+                                         f"*.xlsx{XlsxRecorder.JOURNAL_SUFFIX}")))
+
+
+def recover_recordings(directory):
+    """恢复异常退出遗留的日志；返回供 UI 展示的级别和消息。"""
+    messages = []
+    for journal_path in find_recording_journals(directory):
+        target_path = journal_path[:-len(XlsxRecorder.JOURNAL_SUFFIX)]
+        if os.path.exists(target_path):
+            messages.append(("WARNING", f"恢复日志对应的工作簿已存在，已保留日志: {journal_path}"))
+            continue
+        try:
+            connection = sqlite3.connect(journal_path)
+            try:
+                _export_recording(connection, target_path)
+            finally:
+                connection.close()
+            os.remove(journal_path)
+            messages.append(("SUCCESS", f"已恢复异常中断的数据: {target_path}"))
+        except Exception as error:
+            messages.append(("ERROR", f"恢复采集日志失败，日志已保留: {journal_path} ({error})"))
+    return messages
 
 
 class EngineCallbacks:
@@ -54,6 +256,10 @@ class EngineCallbacks:
 
     def channel_update(self, channel, power_mw):
         """每轮每通道一次；power_mw 读取失败/禁用为 None"""
+        pass
+
+    def sample_complete(self, timestamp, powers):
+        """一轮采集完成；powers 为全局通道号到功率值的映射。"""
         pass
 
     def stats(self, data_count, elapsed_sec):
@@ -78,7 +284,7 @@ class EngineCallbacks:
 
 
 class MonitorEngine:
-    def __init__(self, laser, buses, channels, csv_path, *,
+    def __init__(self, laser, buses, channels, xlsx_path, *,
                  runtime_hours, interval_seconds, warning_delay_minutes,
                  alarm_threshold_mw, callbacks=None):
         """
@@ -90,7 +296,7 @@ class MonitorEngine:
         self.laser = laser
         self.buses = list(buses)
         self.channels = list(channels)
-        self.csv_path = csv_path
+        self.xlsx_path = os.fspath(xlsx_path)
         self.runtime_seconds = self._number(runtime_hours, "运行时长", positive=True) * 3600
         self.interval = self._number(interval_seconds, "采集间隔", positive=True)
         self.warning_delay_sec = self._number(warning_delay_minutes, "预警延迟") * 60
@@ -251,11 +457,7 @@ class MonitorEngine:
         reason = "stopped"
         try:
             # 老化记录不可被同名文件静默覆盖。
-            with open(self.csv_path, "x", newline="", encoding="utf-8-sig") as f:
-                writer = csv.writer(f)
-                writer.writerow(["时间"] + [name for _, name in LASER_CSV_FIELDS]
-                                + [f"光学功率{c.ch}" for c in self.channels])
-                f.flush()
+            with XlsxRecorder(self.xlsx_path, self.buses) as recorder:
                 self._pool = ThreadPoolExecutor(max_workers=max(1, len(self.buses)),
                                                 thread_name_prefix="opm-poll")
                 active_ids = {id(c) for bus in self.buses for c in bus.channels}
@@ -270,7 +472,7 @@ class MonitorEngine:
                         reason = "runtime_reached"
                         break
                     next_round = time.monotonic() + self.interval
-                    self._collect(writer, f, active_ids)
+                    self._collect(recorder, active_ids)
                     self._sleep_interval(next_round)
         except Exception as e:
             self._notify("log", "ERROR", f"监控线程异常: {e}")
@@ -316,7 +518,7 @@ class MonitorEngine:
             self._wake.wait(remaining)
             self._wake.clear()
 
-    def _collect(self, writer, f, active_ids):
+    def _collect(self, recorder, active_ids):
         try:
             params = self.laser.query()
             if params is not None and not isinstance(params, dict):
@@ -352,12 +554,10 @@ class MonitorEngine:
         if self._stop.is_set():
             return
 
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        row = [ts] + [(params or {}).get(key, "") for key, _ in LASER_CSV_FIELDS]
+        timestamp = datetime.now()
         low = []
         for c in self.channels:
             if id(c) not in active_ids or id(c) not in enabled_ids or not c.enabled:
-                row.append("")
                 results[id(c)] = None
                 continue
             p = results.get(id(c))
@@ -368,7 +568,6 @@ class MonitorEngine:
             except (TypeError, ValueError, OverflowError):
                 p = None
             results[id(c)] = p
-            row.append("" if p is None else round(p, 6))
             threshold = c.threshold_mw if c.threshold_mw is not None else self.global_threshold
             try:
                 threshold = self._number(threshold, f"CH{c.ch}阈值")
@@ -379,8 +578,7 @@ class MonitorEngine:
             if p is None or p < threshold:
                 low.append(c.ch)
         try:
-            writer.writerow(row)
-            f.flush()
+            recorder.write_sample(timestamp, params, results)
         except Exception:
             if low:
                 self._enter_warning(low)
@@ -394,6 +592,8 @@ class MonitorEngine:
             c.power_mw = power
             c.online = power is not None
             self._notify("channel_update", c, power)
+        self._notify("sample_complete", timestamp,
+                     {c.ch: results.get(id(c)) for c in self.channels})
 
         if low and not self.warning_active:
             self._enter_warning(low)

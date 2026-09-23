@@ -1,22 +1,24 @@
 """监控引擎无硬件回归测试：验证报警及时关停、故障隔离、计时及停止竞态。
 
-覆盖独占 CSV、系统时间跳变、暂停计时、采集间隔、回调异常、主站异常、
+覆盖独占 Excel、系统时间跳变、暂停计时、采集间隔、回调异常、主站异常、
 无效读数、在途关停与继续、轮询回收期间禁止重启。所有设备均为内存桩，
 不创建串口或发送真实硬件指令。运行：python 测试脚本/监控引擎回归测试.py
 """
 
-import csv
 import sys
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import monitor
+from 测试脚本.xlsx测试工具 import read_sheet_rows, sheet_names
 
 
 def wait_until(predicate, timeout=2):
@@ -81,6 +83,7 @@ class Recorder(monitor.EngineCallbacks):
         self.finished_reason = None
         self.params = []
         self.updates = {}
+        self.samples = []
 
     def log(self, level, message):
         self.logs.append((level, message))
@@ -93,6 +96,9 @@ class Recorder(monitor.EngineCallbacks):
 
     def channel_update(self, ch, power):
         self.updates[ch.ch] = power
+
+    def sample_complete(self, timestamp, powers):
+        self.samples.append((timestamp, powers))
 
     def warning_enter(self, low):
         self.warning = low
@@ -116,7 +122,7 @@ class MonitorTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(patch.stopall)
         patch.object(monitor, "winsound", None).start()
-        self.path = Path(self.temp.name) / "data.csv"
+        self.path = Path(self.temp.name) / "data.xlsx"
         self.laser = Laser()
         self.channels = [channel()]
         self.bus = Bus(self.channels)
@@ -138,11 +144,10 @@ class MonitorTests(unittest.TestCase):
         self.addCleanup(cleanup)
         return engine
 
-    def read_rows(self):
-        with self.path.open(encoding="utf-8-sig", newline="") as stream:
-            return list(csv.reader(stream))
+    def read_rows(self, sheet_name="主站1"):
+        return read_sheet_rows(self.path, sheet_name)
 
-    def test_existing_csv_is_not_overwritten_and_states_are_ordered(self):
+    def test_existing_xlsx_is_not_overwritten_and_states_are_ordered(self):
         original = b"old monitoring record\n"
         self.path.write_bytes(original)
         engine = self.make_engine()
@@ -153,35 +158,46 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.rec.finished_reason, "error")
         self.assertEqual(self.laser.query_calls, 0)
 
-    def test_csv_failure_during_low_power_preserves_delayed_shutdown(self):
+    def test_each_sample_is_committed_to_durable_journal(self):
+        engine = self.make_engine()
+        engine.start()
+        self.assertTrue(wait_until(lambda: engine.data_count >= 2))
+        committed_count = engine.data_count
+        journal = Path(str(self.path) + monitor.XlsxRecorder.JOURNAL_SUFFIX)
+        self.assertTrue(journal.exists())
+        self.assertFalse(self.path.exists())
+        connection = sqlite3.connect(journal)
+        try:
+            saved_count = connection.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
+        finally:
+            connection.close()
+        self.assertGreaterEqual(saved_count, committed_count)
+
+        engine.stop_monitor()
+        self.assertTrue(engine.join(2))
+        self.assertTrue(self.path.exists())
+        self.assertFalse(journal.exists())
+
+    def test_incomplete_journal_is_recovered_to_xlsx(self):
+        recorder = monitor.XlsxRecorder(self.path, [self.bus])
+        recorder.__enter__()
+        recorder.write_sample(datetime(2026, 9, 22, 12, 0, 0),
+                              {"current_act": 802}, {id(self.channels[0]): 1.25})
+        journal = Path(recorder.journal_path)
+        recorder.connection.close()
+        recorder.connection = None
+
+        messages = monitor.recover_recordings(self.temp.name)
+
+        self.assertEqual(messages[0][0], "SUCCESS")
+        self.assertTrue(self.path.exists())
+        self.assertFalse(journal.exists())
+        self.assertEqual(self.read_rows()[1][-1], "1.25")
+
+    def test_xlsx_failure_during_low_power_preserves_delayed_shutdown(self):
         self.bus.power = 0
-        real_open = open
-
-        class FailingRecordFile:
-            def __init__(self, stream):
-                self.stream = stream
-                self.writes = 0
-
-            def __enter__(self):
-                self.stream.__enter__()
-                return self
-
-            def __exit__(self, *args):
-                return self.stream.__exit__(*args)
-
-            def write(self, value):
-                self.writes += 1
-                if self.writes > 1:
-                    raise OSError("模拟数据行写入时磁盘已满")
-                return self.stream.write(value)
-
-            def flush(self):
-                return self.stream.flush()
-
-        def failing_open(*args, **kwargs):
-            return FailingRecordFile(real_open(*args, **kwargs))
-
-        with patch.object(monitor, "open", failing_open, create=True):
+        with patch.object(monitor.XlsxRecorder, "write_sample",
+                          side_effect=OSError("模拟数据行写入时磁盘已满")):
             engine = self.make_engine(warning_delay_minutes=0.06 / 60)
             engine.start()
             self.assertTrue(engine.join(1))
@@ -193,20 +209,13 @@ class MonitorTests(unittest.TestCase):
 
     def test_continue_after_record_failure_finishes_error_without_reusing_file(self):
         self.bus.power = 0
-        writer_factory = csv.writer
         writes = []
         error_waiting = threading.Event()
         original_log = self.rec.log
 
-        class FailedWriter:
-            def __init__(self, stream):
-                self.inner = writer_factory(stream)
-
-            def writerow(self, row):
-                writes.append(row)
-                if len(writes) > 1:
-                    raise OSError("模拟文件记录失败")
-                return self.inner.writerow(row)
+        def failed_write(*args):
+            writes.append(args)
+            raise OSError("模拟文件记录失败")
 
         def log(level, message):
             original_log(level, message)
@@ -214,7 +223,7 @@ class MonitorTests(unittest.TestCase):
                 error_waiting.set()
 
         self.rec.log = log
-        with patch.object(monitor.csv, "writer", FailedWriter):
+        with patch.object(monitor.XlsxRecorder, "write_sample", side_effect=failed_write):
             engine = self.make_engine()
             engine.start()
             self.assertTrue(error_waiting.wait(1))
@@ -222,7 +231,7 @@ class MonitorTests(unittest.TestCase):
             self.assertTrue(engine.join(1))
         self.assertEqual(self.rec.finished_reason, "error")
         self.assertEqual(self.rec.continues, 1)
-        self.assertEqual(len(writes), 2)
+        self.assertEqual(len(writes), 1)
         self.assertEqual(self.laser.off_calls, 0)
 
     def test_runtime_expiry_does_not_wait_for_long_sample_interval(self):
@@ -311,11 +320,37 @@ class MonitorTests(unittest.TestCase):
         engine.start()
         self.assertTrue(wait_until(lambda: self.rec.warning is not None))
         self.assertEqual(self.rec.warning, [9])
-        self.assertEqual(self.read_rows()[1][-2:], ["1.0", ""])
         self.assertFalse(bad_channel.online)
         self.assertIsNone(bad_channel.power_mw)
         self.assertEqual(self.rec.updates, {1: 1.0, 9: None})
         self.assertTrue(engine.running)
+        engine.stop_monitor()
+        self.assertTrue(engine.join(2))
+        self.assertEqual(sheet_names(self.path), ["主站1", "主站2"])
+        self.assertEqual(self.read_rows("主站1")[1][-1], "1.0")
+        self.assertEqual(self.read_rows("主站2")[1][-1], "")
+
+    def test_four_masters_are_saved_to_separate_sheets(self):
+        self.channels = [channel(number) for number in range(1, 33)]
+        buses = [Bus(self.channels[index * 8:(index + 1) * 8], master=index + 1)
+                 for index in range(4)]
+        engine = self.make_engine(buses=buses)
+        engine.start()
+        self.assertTrue(wait_until(lambda: engine.data_count >= 1))
+        engine.stop_monitor()
+        self.assertTrue(engine.join(2))
+
+        self.assertEqual(sheet_names(self.path), ["主站1", "主站2", "主站3", "主站4"])
+        self.assertTrue(self.rec.samples)
+        sample_time, sample_powers = self.rec.samples[0]
+        self.assertIsInstance(sample_time, datetime)
+        self.assertEqual(set(sample_powers), set(range(1, 33)))
+        self.assertTrue(all(value == 1.0 for value in sample_powers.values()))
+        for master in range(1, 5):
+            rows = self.read_rows(f"主站{master}")
+            self.assertEqual(len(rows[0]), 17)
+            self.assertEqual(rows[0][-1], f"光学功率{master * 8}")
+            self.assertEqual(len(rows), engine.data_count + 1)
 
     def test_laser_query_and_callback_exceptions_do_not_abort_collection(self):
         def broken_query():
@@ -342,6 +377,8 @@ class MonitorTests(unittest.TestCase):
         engine.start()
         self.assertTrue(wait_until(lambda: self.rec.warning is not None))
         self.assertEqual(self.rec.warning, [1])
+        engine.stop_monitor()
+        self.assertTrue(engine.join(2))
         self.assertEqual(self.read_rows()[1][-1], "")
         self.assertFalse(self.channels[0].online)
 
@@ -356,10 +393,12 @@ class MonitorTests(unittest.TestCase):
         engine.start()
         self.assertTrue(wait_until(lambda: engine.data_count >= 1))
         self.assertIsNone(self.rec.warning)
-        self.assertEqual(self.read_rows()[1][-2:], ["", ""])
         self.assertTrue(wait_until(lambda: len(self.rec.updates) == 2))
         self.assertEqual(self.rec.updates, {1: None, 9: None})
         self.assertFalse(inactive.online)
+        engine.stop_monitor()
+        self.assertTrue(engine.join(2))
+        self.assertEqual(self.read_rows()[1][-1], "")
 
     def test_enabling_unpolled_channel_does_not_trigger_false_warning(self):
         self.channels[0].enabled = False
@@ -379,6 +418,8 @@ class MonitorTests(unittest.TestCase):
         release.set()
         self.assertTrue(wait_until(lambda: engine.data_count == 1))
         self.assertIsNone(self.rec.warning)
+        engine.stop_monitor()
+        self.assertTrue(engine.join(2))
         self.assertEqual(self.read_rows()[1][-1], "")
 
     def test_shutdown_exception_retries_without_terminating_warning(self):
@@ -445,8 +486,8 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(engine.is_alive())
         self.assertEqual(self.laser.off_calls, 0)
         self.assertIsNone(self.rec.warning)
-        self.assertEqual(self.read_rows(), [["时间"] + [name for _, name in monitor.LASER_CSV_FIELDS]
-                                          + ["光学功率1"]])
+        self.assertEqual(self.read_rows(), [["时间"] + [name for _, name in monitor.LASER_DATA_FIELDS]
+                                           + ["光学功率1"]])
 
     def test_invalid_timing_or_threshold_rejected(self):
         for values in ({"runtime_hours": float("inf")}, {"interval_seconds": 0},

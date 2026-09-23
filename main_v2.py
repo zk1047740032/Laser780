@@ -1,7 +1,7 @@
 """光纤-裸板780老化监控 v2 —— 串口直控版（PyQt5）
 
 按 docs/开发提示词.md 开发：激光器、功率计全部串口直接通信（不再用
-pywinauto 操控上位机），功能与 main.py 对齐（监控、CSV 记录、低功率
+pywinauto 操控上位机），功能与 main.py 对齐（监控、Excel 分表记录、低功率
 声光报警、报警暂停、延时自动关停、继续恢复），并支持 4 主站 × 8 路
 共 32 路功率计的独立控制。
 
@@ -10,19 +10,22 @@ pywinauto 操控上位机），功能与 main.py 对齐（监控、CSV 记录、
 """
 
 import os
+import math
 import sys
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from html import escape
 
-from PyQt5.QtCore import Qt, QObject, QTimer, pyqtSignal
+from PyQt5.QtCore import QPointF, QRectF, Qt, QObject, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
                              QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                              QMainWindow, QMessageBox, QPushButton, QScrollArea,
                              QSpinBox, QDoubleSpinBox, QSplitter, QTextBrowser,
-                             QVBoxLayout, QWidget)
+                             QToolTip, QVBoxLayout, QWidget)
 
 import config as config_mod
 import monitor
@@ -38,6 +41,12 @@ STATE_TEXT = {
     monitor.STATE_STOPPED: ("状态: 已停止", COLORS["error"]),
     monitor.STATE_FINISHED: ("状态: 已完成", COLORS["ok"]),
 }
+
+POWER_HISTORY_LIMIT = 3600
+CURVE_COLORS = (
+    "#2563EB", "#DC2626", "#16A34A", "#D97706",
+    "#7C3AED", "#0891B2", "#DB2777", "#4B5563",
+)
 
 
 def list_com_ports():
@@ -77,13 +86,14 @@ def open_devices(laser_com, masters, mock, cancel, log):
         raise
 
 
-def unused_csv_path(path):
+def unused_xlsx_path(path):
     """重复开始时使用新文件名，历史采集记录不可被截断。"""
     base, ext = os.path.splitext(path)
     candidate = path
     suffix = 1
-    while os.path.exists(candidate):
-        candidate = f"{base}_{suffix}{ext or '.csv'}"
+    while (os.path.exists(candidate)
+           or os.path.exists(candidate + monitor.XlsxRecorder.JOURNAL_SUFFIX)):
+        candidate = f"{base}_{suffix}{ext or '.xlsx'}"
         suffix += 1
     return candidate
 
@@ -94,6 +104,7 @@ class EngineBridge(QObject, monitor.EngineCallbacks):
     state_sig = pyqtSignal(str)
     laser_sig = pyqtSignal(object)
     channel_sig = pyqtSignal(object, object)
+    sample_sig = pyqtSignal(object, object)
     stats_sig = pyqtSignal(int, int)
     warn_enter_sig = pyqtSignal(list)
     warn_countdown_sig = pyqtSignal(int)
@@ -112,6 +123,9 @@ class EngineBridge(QObject, monitor.EngineCallbacks):
 
     def channel_update(self, channel, power_mw):
         self.channel_sig.emit(channel, power_mw)
+
+    def sample_complete(self, timestamp, powers):
+        self.sample_sig.emit(timestamp, powers)
 
     def stats(self, data_count, elapsed_sec):
         self.stats_sig.emit(data_count, elapsed_sec)
@@ -202,6 +216,236 @@ class LaserTile(QFrame):
             self.value_label.setText("--")
         else:
             self.value_label.setText(fmt(value) if fmt else str(value))
+
+
+class MasterCurveCard(QFrame):
+    """主站功率曲线入口卡片。"""
+    clicked = pyqtSignal(int)
+
+    def __init__(self, master):
+        super().__init__()
+        self.master = master
+        self.setObjectName("curveCard")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(64)
+        self.setMinimumWidth(96)
+        self.setStyleSheet(
+            "QFrame#curveCard { background: #FFFFFF; border: 1px solid #DCE3EB;"
+            " border-radius: 8px; }"
+            "QFrame#curveCard:hover { background: #F3F7FF; border-color: #4F83CC; }"
+            "QFrame#curveCard QLabel { background: transparent; border: none; }")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(2)
+        title = QLabel(f"主站{master}")
+        title.setStyleSheet("font-size: 13px; font-weight: bold; color: #34495E;")
+        self.count_label = QLabel("暂无数据")
+        self.count_label.setStyleSheet("font-size: 10px; color: #8A94A6;")
+        layout.addWidget(title)
+        layout.addWidget(self.count_label)
+
+    def set_count(self, count):
+        text = "暂无数据" if count <= 0 else f"{count} 个采样点"
+        self.count_label.setText(f"{text}")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(self.master)
+        super().mousePressEvent(event)
+
+
+class PowerCurveWidget(QWidget):
+    """使用 Qt 原生绘制一个主站的 8 路实时功率曲线。"""
+
+    def __init__(self, master, history, parent=None):
+        super().__init__(parent)
+        self.master = master
+        self.history = history
+        self.channels = list(range((master - 1) * 8 + 1, master * 8 + 1))
+        self._panel_rects = {}
+        self._plot_rects = {}
+        self._hover_samples = []
+        self.setMinimumSize(900, 680)
+        self.setMouseTracking(True)
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setInterval(500)
+        self._refresh_timer.timeout.connect(self.update)
+        self._refresh_timer.start()
+
+    @staticmethod
+    def _valid_number(value):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if math.isfinite(number) else None
+
+    def _series(self):
+        return {ch: list(self.history.get(ch, ())) for ch in self.channels}
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.fillRect(self.rect(), QColor("#FFFFFF"))
+
+        series = self._series()
+        timeline = max(series.values(), key=len, default=[])
+        if not timeline:
+            painter.setPen(QColor("#8A94A6"))
+            painter.drawText(self.rect(), Qt.AlignCenter, "暂无功率数据")
+            self._panel_rects = {}
+            self._plot_rects = {}
+            self._hover_samples = []
+            return
+
+        timestamps = [item[0] for item in timeline]
+        start_time, end_time = timestamps[0], timestamps[-1]
+        try:
+            duration = max(0.0, (end_time - start_time).total_seconds())
+        except (AttributeError, TypeError):
+            duration = 0.0
+
+        self._panel_rects = {}
+        self._plot_rects = {}
+
+        def time_text(value):
+            return value.strftime("%H:%M:%S") if hasattr(value, "strftime") else str(value)
+
+        def x_at(index, timestamp, plot):
+            if duration > 0:
+                try:
+                    fraction = (timestamp - start_time).total_seconds() / duration
+                except (AttributeError, TypeError):
+                    fraction = index / max(1, len(timeline) - 1)
+            else:
+                fraction = index / max(1, len(timeline) - 1)
+            return plot.left() + max(0.0, min(1.0, fraction)) * plot.width()
+
+        column_gap, row_gap = 16, 10
+        outer_margin = 12
+        panel_width = max(1, (self.width() - outer_margin * 2 - column_gap) / 2)
+        panel_height = max(1, (self.height() - outer_margin * 2 - row_gap * 3) / 4)
+        for offset, ch in enumerate(self.channels):
+            row, column = divmod(offset, 2)
+            panel = QRectF(outer_margin + column * (panel_width + column_gap),
+                           outer_margin + row * (panel_height + row_gap),
+                           panel_width, panel_height)
+            plot = QRectF(panel.left() + 48, panel.top() + 27,
+                          max(1, panel.width() - 60), max(1, panel.height() - 55))
+            self._panel_rects[ch] = panel
+            self._plot_rects[ch] = plot
+            color = QColor(CURVE_COLORS[offset])
+            painter.setPen(QPen(QColor("#DCE3EB"), 1))
+            painter.setBrush(QColor("#FFFFFF"))
+            painter.drawRoundedRect(panel, 6, 6)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(color)
+            painter.drawText(QRectF(panel.left() + 10, panel.top() + 4, 100, 21),
+                             Qt.AlignLeft | Qt.AlignVCenter, f"CH{ch}")
+
+            valid_values = [number for _, value in series[ch]
+                            for number in [self._valid_number(value)] if number is not None]
+            if not valid_values:
+                painter.setPen(QColor("#9AA5B1"))
+                painter.drawText(plot, Qt.AlignCenter, "暂无有效功率数据")
+                continue
+
+            y_min, y_max = min(valid_values), max(valid_values)
+            padding = max(abs(y_max) * 0.1, 0.1) if math.isclose(y_min, y_max) \
+                else (y_max - y_min) * 0.08
+            y_min -= padding
+            y_max += padding
+
+            def y_at(value):
+                return plot.bottom() - (value - y_min) / (y_max - y_min) * plot.height()
+
+            painter.setPen(QPen(QColor("#EDF0F4"), 1))
+            for step in range(3):
+                y = plot.top() + plot.height() * step / 2
+                painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+                label_value = y_max - (y_max - y_min) * step / 2
+                painter.setPen(QColor("#6B7280"))
+                painter.drawText(QRectF(panel.left() + 3, y - 8, 41, 16),
+                                 Qt.AlignRight | Qt.AlignVCenter, f"{label_value:.3f}")
+                painter.setPen(QPen(QColor("#EDF0F4"), 1))
+            for step in range(3):
+                x = plot.left() + plot.width() * step / 2
+                painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
+            painter.setPen(QPen(QColor("#AAB3BD"), 1))
+            painter.drawRect(plot)
+
+            path = QPainterPath()
+            drawing = False
+            point_count = 0
+            for index, (timestamp, value) in enumerate(series[ch]):
+                number = self._valid_number(value)
+                if number is None:
+                    drawing = False
+                    continue
+                point = QPointF(x_at(index, timestamp, plot), y_at(number))
+                if drawing:
+                    path.lineTo(point)
+                else:
+                    path.moveTo(point)
+                    drawing = True
+                point_count += 1
+            painter.setPen(QPen(color, 1.8))
+            painter.drawPath(path)
+            if point_count == 1:
+                painter.setBrush(color)
+                painter.drawEllipse(path.currentPosition(), 2.5, 2.5)
+                painter.setBrush(Qt.NoBrush)
+
+            painter.setPen(QColor("#6B7280"))
+            painter.drawText(QRectF(plot.left(), panel.bottom() - 22, 75, 16),
+                             Qt.AlignLeft | Qt.AlignVCenter, time_text(start_time))
+            painter.drawText(QRectF(plot.right() - 75, panel.bottom() - 22, 75, 16),
+                             Qt.AlignRight | Qt.AlignVCenter, time_text(end_time))
+
+        self._hover_samples = []
+        for index, timestamp in enumerate(timestamps):
+            for ch in self.channels:
+                values = series[ch][index][1] if index < len(series[ch]) else None
+                self._hover_samples.append(
+                    (ch, x_at(index, timestamp, self._plot_rects[ch]), timestamp, values))
+
+    def mouseMoveEvent(self, event):
+        channel = next((ch for ch, panel in self._panel_rects.items()
+                        if panel.contains(event.pos())), None)
+        if channel is None or not self._hover_samples:
+            QToolTip.hideText()
+            return
+        points = [item for item in self._hover_samples if item[0] == channel]
+        _, _, timestamp, value = min(points, key=lambda item: abs(item[1] - event.pos().x()))
+        time_label = timestamp.strftime("%Y-%m-%d %H:%M:%S") \
+            if hasattr(timestamp, "strftime") else str(timestamp)
+        value = self._valid_number(value)
+        QToolTip.showText(event.globalPos(),
+                          f"CH{channel}\n{time_label}\n功率: {'--' if value is None else f'{value:.3f} mW'}",
+                          self)
+
+    def leaveEvent(self, event):
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+
+class PowerCurveDialog(QDialog):
+    """主站功率曲线弹窗。"""
+
+    def __init__(self, master, history, parent=None):
+        super().__init__(parent)
+        self.master = master
+        self.setWindowTitle(f"主站{master} 功率曲线")
+        self.resize(1120, 800)
+        layout = QVBoxLayout(self)
+        hint = QLabel(f"主站{master} · 8 路功率 · 最近 {POWER_HISTORY_LIMIT} 个采样点（曲线空缺表示该次采集无有效数据）")
+        hint.setStyleSheet("color: #6B7280;")
+        layout.addWidget(hint)
+        self.chart = PowerCurveWidget(master, history, self)
+        layout.addWidget(self.chart, stretch=1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
 
 
 class ChannelDialog(QDialog):
@@ -313,7 +557,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("光纤-裸板780老化监控 v2")
         avail = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(1430, avail.width() - 40), min(980, avail.height() - 60))
+        self.resize(min(1360, avail.width() - 30), min(1000, avail.height() - 100))
 
         self.bridge = EngineBridge()
         self._connect_bridge()
@@ -330,7 +574,11 @@ class MainWindow(QMainWindow):
         self._setup_cancel = threading.Event()
         self._io_pool = ThreadPoolExecutor(max_workers=1)
         self._device_futures = []
+        self._recovery_future = None
         self._finish_reason = None
+        self.power_history = {
+            ch: deque(maxlen=POWER_HISTORY_LIMIT) for ch in range(1, 33)
+        }
 
         self._load_config_to_models()
         self._build_ui()
@@ -342,6 +590,12 @@ class MainWindow(QMainWindow):
         cfg, note = config_mod.load()
         if note:
             self._log("SYSTEM" if note.startswith("已加载") else "WARNING", note)
+        recovery_dir = self.config_data.get("csv_last_dir") or os.getcwd()
+        journals = monitor.find_recording_journals(recovery_dir)
+        if journals:
+            self._log("WARNING", f"发现 {len(journals)} 份异常中断的采集日志，正在后台恢复")
+            self._recovery_future = self._io_pool.submit(
+                monitor.recover_recordings, recovery_dir)
         self._lifecycle_timer = QTimer(self)
         self._lifecycle_timer.setInterval(50)
         self._lifecycle_timer.timeout.connect(self._poll_lifecycle)
@@ -386,7 +640,7 @@ class MainWindow(QMainWindow):
         self.file_edit = QLineEdit()
         default_dir = self.config_data.get("csv_last_dir") or os.getcwd()
         self.file_edit.setText(os.path.join(
-            default_dir, f"laser_power_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"))
+            default_dir, f"laser_power_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"))
         file_row = QHBoxLayout()
         file_row.addWidget(self.file_edit)
         self.browse_btn = QPushButton("浏览")
@@ -397,31 +651,41 @@ class MainWindow(QMainWindow):
 
         conn_box = QGroupBox("连接设置")
         conn_layout = QGridLayout(conn_box)
+        conn_layout.setContentsMargins(4, 4, 4, 4)
         conn_layout.setHorizontalSpacing(8)
-        conn_layout.setVerticalSpacing(8)
+        conn_layout.setVerticalSpacing(6)
+        conn_layout.setColumnStretch(1, 1)
+        conn_layout.setColumnStretch(3, 1)
 
-        conn_layout.addWidget(QLabel("激光器串口:"), 0, 0)
+        available_ports = list_com_ports()
+        known_ports = (available_ports + [self.config_data["laser_com"]]
+                       + [master.get("com", "") for master in self.config_data["masters"]])
+        conn_layout.addWidget(QLabel("激光器"), 0, 0)
         self.laser_com_edit = QComboBox()
-        self.laser_com_edit.setEditable(True)
-        self.laser_com_edit.addItems(list_com_ports())
-        self.laser_com_edit.setCurrentText(self.config_data["laser_com"])
-        conn_layout.addWidget(self.laser_com_edit, 0, 1)
+        self._populate_port_combo(
+            self.laser_com_edit, known_ports, self.config_data["laser_com"])
+        conn_layout.addWidget(self.laser_com_edit, 0, 1, 1, 2)
+        self.refresh_ports_btn = QPushButton("刷新")
+        self.refresh_ports_btn.setFixedWidth(64)
+        self.refresh_ports_btn.setToolTip("重新扫描可用串口")
+        self.refresh_ports_btn.clicked.connect(self._refresh_com_ports)
+        conn_layout.addWidget(self.refresh_ports_btn, 0, 3)
 
         self.master_rows = []
         for i in range(4):
             check = QCheckBox(f"主站{i + 1}")
             check.setChecked(self.config_data["masters"][i].get("enabled", False))
             combo = QComboBox()
-            combo.setEditable(True)
-            combo.addItems(list_com_ports())
-            combo.setCurrentText(self.config_data["masters"][i].get("com", ""))
-            conn_layout.addWidget(check, i + 1, 0)
-            conn_layout.addWidget(combo, i + 1, 1)
+            self._populate_port_combo(
+                combo, known_ports, self.config_data["masters"][i].get("com", ""))
+            row, pair = divmod(i, 2)
+            conn_layout.addWidget(check, row + 1, pair * 2)
+            conn_layout.addWidget(combo, row + 1, pair * 2 + 1)
             self.master_rows.append((check, combo))
 
         self.mock_check = QCheckBox("模拟模式（无硬件联调）")
         self.mock_check.setChecked(self.config_data.get("mock_mode", False))
-        conn_layout.addWidget(self.mock_check, 5, 0, 1, 2)
+        conn_layout.addWidget(self.mock_check, 3, 0, 1, 4)
         layout.addWidget(conn_box)
 
         param_box = QGroupBox("监控参数")
@@ -492,7 +756,7 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidget(content)
         scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(420)
+        scroll.setFixedWidth(360)
         return scroll
 
     def _build_right_panel(self):
@@ -514,14 +778,31 @@ class MainWindow(QMainWindow):
             ("pd2", "Power2", "mW", None),
             ("power_pd", "Power", "mW", None),
             ("temp_case", "箱温度", "℃", lambda v: f"{v:.3f}"),
-            ("hours", "累计运行", "", None),
         ]
         for i, (key, name, unit, fmt) in enumerate(tiles):
             tile = LaserTile(name, unit)
             self.laser_tiles[key] = (tile, fmt)
-            laser_grid.addWidget(tile, i // 5, i % 5)
-        laser_grid.setColumnStretch(5, 1)
-        layout.addWidget(laser_box)
+            laser_grid.addWidget(tile, i // 4, i % 4)
+        for column in range(4):
+            laser_grid.setColumnStretch(column, 1)
+
+        curve_box = QGroupBox("功率曲线")
+        curve_grid = QGridLayout(curve_box)
+        curve_grid.setSpacing(8)
+        self.curve_cards = {}
+        for master in range(1, 5):
+            card = MasterCurveCard(master)
+            card.clicked.connect(self._open_power_curve)
+            curve_grid.addWidget(card, (master - 1) // 2, (master - 1) % 2)
+            self.curve_cards[master] = card
+        curve_grid.setColumnStretch(0, 1)
+        curve_grid.setColumnStretch(1, 1)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
+        top_row.addWidget(laser_box, stretch=5)
+        top_row.addWidget(curve_box, stretch=2)
+        layout.addLayout(top_row)
 
         ch_box = QGroupBox("功率计通道（行 = 主站，列 = 地址 1~8；点击卡片设置单路）")
         ch_grid = QGridLayout(ch_box)
@@ -556,6 +837,7 @@ class MainWindow(QMainWindow):
         self.bridge.state_sig.connect(self._on_state)
         self.bridge.laser_sig.connect(self._on_laser_params)
         self.bridge.channel_sig.connect(self._on_channel)
+        self.bridge.sample_sig.connect(self._on_sample)
         self.bridge.stats_sig.connect(self._on_stats)
         self.bridge.warn_enter_sig.connect(self._on_warn_enter)
         self.bridge.warn_countdown_sig.connect(self._on_warn_countdown)
@@ -577,16 +859,55 @@ class MainWindow(QMainWindow):
             f'<span style="color:{color}">[{ts}] [{level}] {escape(msg)}</span>')
 
     # ---------- 开始 / 停止 / 继续 ----------
+    @staticmethod
+    def _populate_port_combo(combo, ports, selected=""):
+        """用扫描结果填充只读串口下拉框，并保留当前或已保存的选择。"""
+        selected = (selected or "").strip()
+        choices = []
+        seen = set()
+        for port in ports:
+            port = str(port).strip()
+            key = port.casefold()
+            if port and key not in seen:
+                choices.append(port)
+                seen.add(key)
+        if selected and selected.casefold() not in seen:
+            choices.append(selected)
+
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(choices)
+        if selected:
+            index = next((i for i in range(combo.count())
+                          if combo.itemText(i).casefold() == selected.casefold()), -1)
+            combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+
+    def _refresh_com_ports(self):
+        ports = list_com_ports()
+        combos = [self.laser_com_edit] + [combo for _, combo in self.master_rows]
+        selections = [combo.currentText() for combo in combos]
+        choices = ports + selections
+        for combo, selected in zip(combos, selections):
+            self._populate_port_combo(combo, choices, selected)
+        if ports:
+            self._log("INFO", f"串口列表已刷新，共发现 {len(ports)} 个端口")
+        else:
+            self._log("WARNING", "串口列表已刷新，未发现可用端口")
+
     def _start_monitor(self):
         if (self._starting or self._stopping or self._closing
                 or self.engine is not None and self.engine.is_alive()):
             return
-        csv_path = self.file_edit.text().strip()
-        if not csv_path:
+        xlsx_path = self.file_edit.text().strip()
+        if not xlsx_path:
             QMessageBox.critical(self, "错误", "请填写数据保存文件路径")
             return
-        csv_path = os.path.abspath(csv_path)
-        if not os.path.isdir(os.path.dirname(csv_path)) or os.path.isdir(csv_path):
+        xlsx_path = os.path.abspath(xlsx_path)
+        if os.path.splitext(xlsx_path)[1].casefold() != ".xlsx":
+            QMessageBox.critical(self, "错误", "数据保存文件必须使用 .xlsx 格式")
+            return
+        if not os.path.isdir(os.path.dirname(xlsx_path)) or os.path.isdir(xlsx_path):
             QMessageBox.critical(self, "错误", "保存目录不存在，或保存路径指向目录")
             return
 
@@ -605,10 +926,12 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "错误", "启用设备的串口不能为空或重复")
             return
 
-        csv_path = unused_csv_path(csv_path)
-        self.file_edit.setText(csv_path)
+        xlsx_path = unused_xlsx_path(xlsx_path)
+        self.file_edit.setText(xlsx_path)
+        # 持久化本次保存目录，异常退出后下次启动才能定位并恢复日志。
+        self._save_config(silent=True)
         self._pending_settings = dict(
-            csv_path=csv_path, mock=mock, runtime_hours=self.runtime_spin.value(),
+            xlsx_path=xlsx_path, mock=mock, runtime_hours=self.runtime_spin.value(),
             interval_seconds=self.interval_spin.value(),
             warning_delay_minutes=self.delay_spin.value(),
             alarm_threshold_mw=self.threshold_spin.value())
@@ -619,6 +942,10 @@ class MainWindow(QMainWindow):
         self._set_warn_label("状态正常", COLORS["ok"])
         self._on_stats(0, 0)
         self._on_laser_params(None)
+        for history in self.power_history.values():
+            history.clear()
+        for card in self.curve_cards.values():
+            card.set_count(0)
         for channel in self.channels:
             channel.online = False
             channel.power_mw = None
@@ -688,7 +1015,7 @@ class MainWindow(QMainWindow):
         self._refresh_cards()
         try:
             self.engine = monitor.MonitorEngine(
-                laser, buses, self.channels, settings["csv_path"],
+                laser, buses, self.channels, settings["xlsx_path"],
                 runtime_hours=settings["runtime_hours"],
                 interval_seconds=settings["interval_seconds"],
                 warning_delay_minutes=settings["warning_delay_minutes"],
@@ -703,7 +1030,7 @@ class MainWindow(QMainWindow):
             return
         self._log("SUCCESS", f"开始监控（运行 {settings['runtime_hours']}h，"
                   f"间隔 {settings['interval_seconds']}s，{len(buses)} 个主站）")
-        self._log("INFO", f"数据将保存至: {settings['csv_path']}")
+        self._log("INFO", f"数据将保存至: {settings['xlsx_path']}")
 
     def _continue_monitor(self):
         if self.engine is not None:
@@ -721,7 +1048,8 @@ class MainWindow(QMainWindow):
             self.engine.stop_monitor()
 
     def _set_controls_busy(self, busy):
-        for widget in (self.file_edit, self.browse_btn, self.laser_com_edit, self.mock_check,
+        for widget in (self.file_edit, self.browse_btn, self.laser_com_edit,
+                       self.refresh_ports_btn, self.mock_check,
                        self.runtime_spin, self.interval_spin, self.delay_spin, self.threshold_spin):
             widget.setEnabled(not busy and not self._closing)
         for check, combo in self.master_rows:
@@ -738,6 +1066,13 @@ class MainWindow(QMainWindow):
 
     def _poll_lifecycle(self):
         self._device_futures = [future for future in self._device_futures if not future.done()]
+        if self._recovery_future is not None and self._recovery_future.done():
+            future, self._recovery_future = self._recovery_future, None
+            try:
+                for level, message in future.result():
+                    self._log(level, message)
+            except Exception as error:
+                self._log("ERROR", f"恢复异常中断的数据失败: {error}")
         if self._setup_future is not None and self._setup_future.done():
             self._finish_setup()
         alive = self.engine is not None and self.engine.is_alive()
@@ -747,7 +1082,8 @@ class MainWindow(QMainWindow):
             self._finish_reason = None
             self._set_controls_busy(False)
             self._on_state(self.engine.state)
-        if self._closing and not alive and self._setup_future is None and not self._device_futures:
+        if (self._closing and not alive and self._setup_future is None
+                and self._recovery_future is None and not self._device_futures):
             self.close()
 
     def _close_devices(self):
@@ -781,8 +1117,6 @@ class MainWindow(QMainWindow):
     def _on_laser_params(self, params):
         for key, (tile, fmt) in self.laser_tiles.items():
             value = None if params is None else params.get(key)
-            if key == "hours" and value is not None:
-                value = f"{value}h{params.get('minutes', 0):02d}m"
             tile.set_value(value, fmt)
 
     def _refresh_cards(self):
@@ -804,6 +1138,21 @@ class MainWindow(QMainWindow):
             threshold = (self.threshold_spin.value() if channel.threshold_mw is None
                          else channel.threshold_mw)
             card.set_status("alarm" if power_mw < threshold else "ok")
+
+    def _on_sample(self, timestamp, powers):
+        """保存一轮对齐的 32 路内存数据，供四个主站曲线实时查看。"""
+        for ch in range(1, 33):
+            value = powers.get(ch)
+            try:
+                value = float(value) if value is not None else None
+                if value is not None and not math.isfinite(value):
+                    value = None
+            except (TypeError, ValueError, OverflowError):
+                value = None
+            self.power_history[ch].append((timestamp, value))
+        for master, card in self.curve_cards.items():
+            first_ch = (master - 1) * 8 + 1
+            card.set_count(len(self.power_history[first_ch]))
 
     def _on_stats(self, data_count, elapsed_sec):
         self.count_label.setText(f"已采集: {data_count} 条数据")
@@ -847,7 +1196,10 @@ class MainWindow(QMainWindow):
         self._finish_reason = reason
         self.start_btn.setEnabled(False)
 
-    # ---------- 单路设置 ----------
+    # ---------- 曲线与单路设置 ----------
+    def _open_power_curve(self, master):
+        PowerCurveDialog(master, self.power_history, self).exec_()
+
     def _open_channel_dialog(self, channel):
         if self._starting or self._stopping or self._closing:
             return
@@ -866,8 +1218,10 @@ class MainWindow(QMainWindow):
     def _browse_file(self):
         path, _ = QFileDialog.getSaveFileName(
             self, "选择保存文件", self.file_edit.text() or "",
-            "CSV 文件 (*.csv);;所有文件 (*.*)")
+            "Excel 工作簿 (*.xlsx);;所有文件 (*.*)")
         if path:
+            if not os.path.splitext(path)[1]:
+                path += ".xlsx"
             self.file_edit.setText(path)
 
     def _save_config(self, silent=False):
@@ -900,7 +1254,8 @@ class MainWindow(QMainWindow):
         self._set_controls_busy(True)
         if self.engine is not None and self.engine.is_alive():
             self.engine.stop_monitor()
-        if (self._setup_future is not None or any(not future.done() for future in self._device_futures)
+        if (self._setup_future is not None or self._recovery_future is not None
+                or any(not future.done() for future in self._device_futures)
                 or self.engine is not None and self.engine.is_alive()):
             self.status_label.setText("状态: 正在停止并释放设备...")
             event.ignore()
